@@ -49,6 +49,22 @@ public class RedisPersistenceTests
     }
 
     [Test]
+    public async Task Legacy_revision_is_initialized_once_for_concurrent_readers(CancellationToken ct)
+    {
+        await using var fixture = new RedisPersistenceFixture();
+        ILibrarianContainer items = await fixture.Database.GetContainer("items", ct);
+        await items.AddItem("one", "original", ct);
+        IDatabase store = await fixture.GetStore();
+        await store.HashDeleteAsync(fixture.RedisPrefix + "items:document:ONE", "revision");
+
+        var reads = await Task.WhenAll(items.GetItemWithVersion("one", ct).AsTask(), items.GetItemWithVersion("ONE", ct).AsTask());
+        var first = reads[0]!;
+        Check(first.Document == "original" && !string.IsNullOrEmpty(first.Version) && reads[1] == first, "Concurrent readers disagreed on the legacy revision.");
+        Check(await items.DeleteItemIfVersion("one", first.Version, ct), "The initialized revision was not persisted.");
+        Check(await items.GetItemWithVersion("one", ct) is null, "Reading a missing row recreated the revision.");
+    }
+
+    [Test]
     public async ValueTask Mutations_are_visible_immediately_across_instances_without_save(CancellationToken cancellationToken)
     {
         await using var fixture = new RedisPersistenceFixture();

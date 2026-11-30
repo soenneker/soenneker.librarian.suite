@@ -10,13 +10,19 @@ namespace Soenneker.Librarian.Abstractions.Transactions;
 /// IDs differing only by case are conservatively treated as duplicates during batch validation.</remarks>
 public sealed class LibrarianBatch
 {
+    private static readonly IEqualityComparer<(string Container, string Id)> AddressComparer =
+        EqualityComparer<(string Container, string Id)>.Create(
+            static (a, b) => a.Container == b.Container && StringComparer.OrdinalIgnoreCase.Equals(a.Id, b.Id),
+            static address => HashCode.Combine(StringComparer.Ordinal.GetHashCode(address.Container),
+                StringComparer.OrdinalIgnoreCase.GetHashCode(address.Id)));
+
     /// <summary>Copies and validates the batch. Input collections can be reused after construction.</summary>
     public LibrarianBatch(IEnumerable<LibrarianWrite> writes, IEnumerable<LibrarianCondition>? conditions = null)
     {
         ArgumentNullException.ThrowIfNull(writes);
         LibrarianWrite[] writeArray = writes.ToArray();
         LibrarianCondition[] conditionArray = conditions?.ToArray() ?? [];
-        var addresses = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var addresses = new HashSet<(string Container, string Id)>(Math.Max(writeArray.Length, conditionArray.Length), AddressComparer);
         foreach (LibrarianWrite write in writeArray)
         {
             ArgumentNullException.ThrowIfNull(write);
@@ -55,13 +61,11 @@ public sealed class LibrarianBatch
             throw new NotSupportedException("This provider does not support versioned or create-only batch writes.");
     }
 
-    private static void Validate(string container, string id, Dictionary<string, HashSet<string>> addresses)
+    private static void Validate(string container, string id, HashSet<(string Container, string Id)> addresses)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(container);
         ArgumentNullException.ThrowIfNull(id);
-        if (!addresses.TryGetValue(container, out HashSet<string>? ids))
-            addresses.Add(container, ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase));
-        if (!ids.Add(id))
+        if (!addresses.Add((container, id)))
             throw new ArgumentException($"Duplicate document '{id}' in container '{container}'.");
     }
 }

@@ -13,6 +13,25 @@ namespace Soenneker.Librarian.Suite.Tests;
 public class RedisContentionTests
 {
     [Test]
+    [Arguments("name")]
+    [Arguments("na:mé")]
+    public async Task Prepared_batch_uses_the_right_old_index_fields_for_each_row(string path, CancellationToken ct)
+    {
+        await using var fixture = new RedisPersistenceFixture();
+        ILibrarianContainer rows = await fixture.Database.GetContainer("rows", ct);
+        string first = "{\"" + path + "\":1}";
+        string second = "{\"" + path + "\":2}";
+        await rows.AddItem("a", first, ct);
+        await rows.AddItem("b", second, ct);
+        await rows.EnsureIndex(path, ct);
+        var batch = new LibrarianBatch([new("rows", "b", first), new("rows", "a", null)],
+            [new("rows", "a", first)]);
+        if (!await fixture.Database.Execute(batch, ct) || await rows.CountByIndex(path, 2, ct) != 0 ||
+            await rows.CountByIndex(path, 1, ct) != 1 || await rows.GetItem("b", ct) != first)
+            throw new Exception("The batch did not maintain the index after updating and deleting different rows.");
+    }
+
+    [Test]
     public async ValueTask Indexed_read_conflicts_are_bounded_and_the_container_recovers(CancellationToken cancellationToken)
     {
         await using var fixture = new RedisPersistenceFixture();
@@ -94,11 +113,9 @@ public class RedisContentionTests
         if (await database.Execute(conditional, ct) || await items.GetItem("item", ct) != null)
             throw new Exception("A concurrent write bypassed the unindexed document condition.");
 
-        proxy.AfterBatchPrepare = async () =>
-        {
-            proxy.AfterBatchPrepare = null;
-            await items.EnsureIndex("name", ct);
-        };
+        // The failed conditional batch observed an empty schema. Install an index
+        // through the other handle before the next batch uses that cached hint.
+        await items.EnsureIndex("name", ct);
         if (!await database.Execute(new LibrarianBatch([new LibrarianWrite("items", "item", row)]), ct) ||
             await items.CountByIndex("name", "value", ct) != 2)
             throw new Exception("The batch committed without maintaining the newly installed index.");

@@ -233,9 +233,6 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
         await Task.Delay(Random.Shared.Next(1, 10), token).NoSync();
     }
 
-    private static object[] RangeArguments(RedisKey key, string min, string max, bool descending, int skip, int take) =>
-        [key, descending ? max : min, descending ? min : max, "LIMIT", skip, take];
-
     private async ValueTask<LibrarianQueryResult<T>> Indexed<T>(string path, string min, string max, bool descending, int skip, int take, CancellationToken token)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(skip);
@@ -245,11 +242,12 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
         for (var attempt = 0; ; attempt++)
         {
             token.ThrowIfCancellationRequested();
-            RedisResult snapshot = await store.ScriptEvaluateAsync(IndexVersionScript, [Schema, Version], [path]).WaitAsync(token).NoSync();
+            RedisResult snapshot = await store.ScriptEvaluateAsync(IndexRangeScript, [Schema, Version, Index(path)],
+                [path, descending ? "ZREVRANGEBYLEX" : "ZRANGEBYLEX", descending ? max : min, descending ? min : max, skip, take]).WaitAsync(token).NoSync();
             if (snapshot.IsNull) throw new InvalidOperationException($"Index '{path}' does not exist.");
-            var version = (RedisValue)((RedisResult[])snapshot!)[0];
-            RedisResult[] members = (RedisResult[]?)await store.ExecuteAsync(descending ? "ZREVRANGEBYLEX" : "ZRANGEBYLEX",
-                RangeArguments(Index(path), min, max, descending, skip, take)).WaitAsync(token).NoSync() ?? [];
+            var parts = (RedisResult[])snapshot!;
+            var version = (RedisValue)parts[0];
+            var members = (RedisResult[])parts[1]!;
             var documents = new RedisValue[members.Length];
             var conflict = false;
             // Bound in-flight commands and observe cancellation between windows, including large backlogs.

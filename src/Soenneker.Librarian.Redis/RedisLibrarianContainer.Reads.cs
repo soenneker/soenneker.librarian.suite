@@ -25,9 +25,11 @@ public sealed partial class RedisLibrarianContainer
         return checked((int)count);
     }
 
-    private const string IndexVersionScript = """
+    private const string IndexRangeScript = """
         if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 0 then return false end
-        return { redis.call('GET', KEYS[2]) }
+        local members = redis.call(ARGV[2], KEYS[3], ARGV[3], ARGV[4], 'LIMIT', ARGV[5], ARGV[6])
+        if #members == 0 then return { false, members } end
+        return { redis.call('GET', KEYS[2]), members }
         """;
 
     private const string ReadIndexedItemsScript = """

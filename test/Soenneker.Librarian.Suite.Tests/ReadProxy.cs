@@ -15,10 +15,10 @@ public class ReadProxy : DispatchProxy
     protected override object? Invoke(MethodInfo? method, object?[]? args)
     {
         object? result = method!.Invoke(Inner, args);
-        if (method.Name == "ExecuteAsync" && args?[0] is "ZRANGEBYLEX")
-            return After((Task<RedisResult>)result!, AfterRange);
         if (method.Name == "ScriptEvaluateAsync" && args?[0] is string script)
         {
+            if (script.Contains("local members = redis.call(ARGV[2], KEYS[3]", StringComparison.Ordinal))
+                return After((Task<RedisResult>)result!, AfterRange);
             if (script.Contains("local paths = redis.call('SMEMBERS', KEYS[2])", StringComparison.Ordinal))
                 return After((Task<RedisResult>)result!, AfterBatchPrepare);
             if (script.Contains("local temporary = {}", StringComparison.Ordinal) ||

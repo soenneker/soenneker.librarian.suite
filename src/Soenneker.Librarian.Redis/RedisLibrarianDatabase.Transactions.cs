@@ -104,7 +104,7 @@ public sealed partial class RedisLibrarianDatabase
                 }
 
                 ValueTask<bool> Prepare(int i) =>
-                    containers[names[i]].PrepareBatch(store, conditions[i], writes[i], commands, cancellationToken);
+                    containers[names[i]].PrepareBatch(store, conditions[i], writes[i], commands, cancellationToken, firstAttempt: attempt == 0);
 
                 cancellationToken.ThrowIfCancellationRequested();
                 // Observe the commit outcome even if cancellation arrives after submission.
