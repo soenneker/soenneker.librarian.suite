@@ -35,7 +35,19 @@ public sealed partial class RedisLibrarianDatabase
         return 1
         """;
 
-    public async ValueTask<bool> Execute(LibrarianBatch batch, CancellationToken cancellationToken = default)
+    public ValueTask<bool> Execute(LibrarianBatch batch, CancellationToken cancellationToken = default) =>
+        Execute(batch, null, cancellationToken);
+
+    /// <summary>Creates a batch executor that treats addresses in the named collection as case-insensitive
+    /// fields of a single Redis hash. These fields live separately from regular Librarian documents.
+    /// Field conditions and writes commit atomically with the batch's regular document operations.</summary>
+    public Func<LibrarianBatch, CancellationToken, ValueTask<bool>> CreateHashBatchExecutor(string collection)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(collection);
+        return (batch, token) => Execute(batch, collection, token);
+    }
+
+    private async ValueTask<bool> Execute(LibrarianBatch batch, string? hashCollection, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(batch);
         batch.ValidateConcurrency(supportsVersions: false);
@@ -58,7 +70,8 @@ public sealed partial class RedisLibrarianDatabase
         try
         {
             IDatabase store = await GetStore(cancellationToken).NoSync();
-            if (batch.Writes.Count == 0)
+            bool usesHash = hashCollection is not null && containers.ContainsKey(hashCollection);
+            if (batch.Writes.Count == 0 && !usesHash)
             {
                 var keys = new RedisKey[batch.Conditions.Count];
                 var values = new RedisValue[keys.Length * 2];
@@ -87,30 +100,43 @@ public sealed partial class RedisLibrarianDatabase
             for (var attempt = 0; ; attempt++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var commands = new RedisBatchCommands();
+                var commands = new RedisBatchCommands(UseCompactStorage);
                 const int pipelineSize = 8;
                 for (int offset = 0; offset < names.Length; offset += pipelineSize)
                 {
                     int count = Math.Min(pipelineSize, names.Length - offset);
                     List<RedisKey>? keys = null;
                     List<RedisValue>? args = null;
-                    var requested = new bool[count];
+                    var snapshotPositions = new int[count]; // -1 for prepared writes, otherwise one-based snapshot positions
+                    int requested = 0;
                     for (int i = 0; i < count; i++)
                     {
                         int j = offset + i;
+                        if (names[j] == hashCollection) continue;
                         var container = containers[names[j]];
+                        if (attempt == 0 && container.TryPrepareIndexedRow(conditions[j], writes[j], commands))
+                        {
+                            snapshotPositions[i] = -1;
+                            continue;
+                        }
                         if (!container.NeedsBatchSnapshot(writes[j].Length, attempt == 0)) continue;
-                        requested[i] = true;
+                        snapshotPositions[i] = ++requested;
                         container.AppendBatchRead(keys ??= [], args ??= [], conditions[j], writes[j]);
                     }
                     RedisResult[] snapshots = keys is null ? [] : (RedisResult[])(await store.ScriptEvaluateAsync(
                         RedisLibrarianContainer.PrepareBatchScript, keys.ToArray(), args!.ToArray()).WaitAsync(cancellationToken).NoSync())!;
-                    int next = 0;
                     for (int i = 0; i < count; i++)
                     {
                         int j = offset + i;
+                        int position = snapshotPositions[i];
+                        if (position < 0) continue;
+                        if (names[j] == hashCollection)
+                        {
+                            commands.HashFields(StoragePrefix + RedisIndexValue.KeySegment(names[j]) + ":fields", conditions[j], writes[j]);
+                            continue;
+                        }
                         if (!await containers[names[j]].PrepareBatch(store, conditions[j], writes[j], commands, cancellationToken,
-                                requested[i] ? snapshots[next++] : null).NoSync()) return false;
+                                position == 0 ? null : snapshots[position - 1]).NoSync()) return false;
                     }
                 }
 

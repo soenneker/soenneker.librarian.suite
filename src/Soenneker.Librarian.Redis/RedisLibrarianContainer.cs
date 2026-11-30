@@ -32,6 +32,9 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
     private static string SortField(string path) => "sort:" + RedisIndexValue.KeySegment(path);
     private RedisKey Index(string path) => IndexedKey("index:", path);
     private RedisKey Distinct(string path) => IndexedKey("distinct:", path);
+    private Task ChangeVersion(ITransaction transaction) => _database.UseCompactStorage
+        ? transaction.StringSetAsync(Version, Guid.NewGuid().ToString("N"))
+        : transaction.StringIncrementAsync(Version);
     private RedisKey Present(string path) => IndexedKey("present:", path);
     private RedisKey Bucket(string path, string value) => IndexedKey("bucket:", path, value);
 
@@ -109,7 +112,7 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
             string? existing = snapshot[2].IsNull ? null : (string?)snapshot[2];
             if ((mode == "add" && existing is not null) || (mode == "update" && existing is null)) return false;
             if (mode == "delete" && existing is null) return true;
-            var commands = new RedisBatchCommands();
+            var commands = new RedisBatchCommands(_database.UseCompactStorage);
             commands.Version(Version, (RedisValue)snapshot[0], changed: true);
             await PrepareWrites(store, writes, (string[])snapshot[1]!, commands, token).NoSync();
             token.ThrowIfCancellationRequested();
@@ -165,25 +168,64 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
         return items;
     }
 
+    private const string ClearSnapshotScript = """
+        return {redis.call('GET', KEYS[1]), redis.call('SMEMBERS', KEYS[2]), redis.call('SMEMBERS', KEYS[3])}
+        """;
+
+    // A sorted index already contains every bucket value. Skip past the entire
+    // last bucket of each page, even when millions of IDs share that value.
+    private const string ReadBucketValuesScript = """
+        local lower, values = ARGV[1], {}
+        for page = 1, 16 do
+            local members = redis.call('ZRANGEBYLEX', KEYS[1], lower, '+', 'LIMIT', 0, 128)
+            local last
+            for _, member in ipairs(members) do
+                local value = string.sub(member, 1, string.find(member, '!', 1, true)-1)
+                if value ~= last then values[#values+1] = value; last = value end
+            end
+            if #members < 128 then return {false, values} end
+            lower = '(' .. last .. '!~'
+        end
+        return {lower, values}
+        """;
+
     public async ValueTask DeleteAllItems(CancellationToken cancellationToken = default)
     {
         IDatabase store = await Store(cancellationToken).NoSync();
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            RedisValue version = await store.StringGetAsync(Version).NoSync();
-            RedisValue[] paths = await store.SetMembersAsync(Schema).NoSync();
+            var snapshot = (RedisResult[])(await store.ScriptEvaluateAsync(ClearSnapshotScript, [Version, Schema, Ids])
+                .WaitAsync(cancellationToken).NoSync())!;
+            RedisValue version = (RedisValue)snapshot[0];
             var keys = new List<RedisKey> { Ids };
-            foreach (RedisValue id in await store.SetMembersAsync(Ids).NoSync()) keys.Add(Document(id.ToString()));
-            foreach (RedisValue path in paths)
+            foreach (string id in (string[])snapshot[2]!) keys.Add(Document(id));
+            foreach (string path in (string[])snapshot[1]!)
             {
-                var name = path.ToString();
-                keys.Add(Index(name)); keys.Add(Distinct(name)); keys.Add(Present(name));
-                foreach (RedisValue value in await store.SortedSetRangeByRankAsync(Distinct(name)).NoSync()) keys.Add(Bucket(name, value.ToString()));
+                RedisKey index = Index(path);
+                keys.Add(index);
+                if (!_database.UseCompactStorage)
+                {
+                    RedisKey distinct = Distinct(path);
+                    keys.Add(distinct);
+                    foreach (RedisValue value in await store.SortedSetRangeByRankAsync(distinct).NoSync())
+                        keys.Add(Bucket(path, value.ToString()));
+                }
+                keys.Add(Present(path));
+                if (!_database.UseCompactStorage) continue;
+                string? lower = "-";
+                do
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var page = (RedisResult[])(await store.ScriptEvaluateAsync(ReadBucketValuesScript, [index], [lower])
+                        .WaitAsync(cancellationToken).NoSync())!;
+                    foreach (string value in (string[])page[1]!) keys.Add(Bucket(path, value));
+                    lower = (string?)page[0];
+                } while (lower is not null);
             }
             cancellationToken.ThrowIfCancellationRequested();
             ITransaction transaction = Transaction(store, version);
-            var commands = new List<Task> { transaction.KeyDeleteAsync(keys.ToArray()), transaction.StringIncrementAsync(Version) };
+            var commands = new List<Task> { transaction.KeyDeleteAsync(keys.ToArray()), ChangeVersion(transaction) };
             if (await Commit(transaction, commands).NoSync()) return;
         }
     }
@@ -214,13 +256,13 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
                 commands.Add(transaction.HashSetAsync(Document(entry.Id), Field(fieldPath), entry.Value));
                 commands.Add(transaction.HashSetAsync(Document(entry.Id), SortField(fieldPath), entry.Value + "!" + entry.Id));
                 commands.Add(transaction.SortedSetAddAsync(Index(fieldPath), entry.Value + "!" + entry.Id, 0));
-                commands.Add(transaction.SortedSetAddAsync(Distinct(fieldPath), entry.Value, 0));
+                if (!_database.UseCompactStorage) commands.Add(transaction.SortedSetAddAsync(Distinct(fieldPath), entry.Value, 0));
                 commands.Add(transaction.SetAddAsync(Bucket(fieldPath, entry.Value), entry.Id));
                 commands.Add(transaction.SetAddAsync(Present(fieldPath), entry.Id));
             }
             commands.Add(transaction.SetAddAsync(Schema, fieldPath));
             commands.Add(transaction.SetAddAsync(SortSchema, fieldPath));
-            commands.Add(transaction.StringIncrementAsync(Version));
+            commands.Add(ChangeVersion(transaction));
             if (await Commit(transaction, commands).NoSync()) return;
             await RetryIndexConflict(attempt, cancellationToken).NoSync();
         }

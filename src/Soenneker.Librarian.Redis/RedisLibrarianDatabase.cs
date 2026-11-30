@@ -16,6 +16,10 @@ namespace Soenneker.Librarian.Redis;
 
 public sealed partial class RedisLibrarianDatabase : ILibrarianDatabase
 {
+    /// <summary>Uses opaque batch revisions and derives bucket names from the sorted index when clearing a container.
+    /// Enable for a dedicated namespace where all writers use this layout.</summary>
+    public bool UseCompactStorage { get; init; }
+
     internal string StoragePrefix { get; }
     private readonly IRedisClient? _client;
     private readonly Func<CancellationToken, ValueTask<IDatabase>>? _storeFactory;

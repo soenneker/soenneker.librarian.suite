@@ -25,7 +25,7 @@ public sealed partial class RedisLibrarianContainer
                 if (!entries[i + 1].IsNull)
                     commands.Add(transaction.HashSetAsync(Document(entries[i].ToString()), SortField(path), entries[i + 1] + "!" + entries[i]));
             commands.Add(transaction.SetAddAsync(SortSchema, path));
-            commands.Add(transaction.StringIncrementAsync(Version));
+            commands.Add(ChangeVersion(transaction));
             if (await Commit(transaction, commands).NoSync()) return;
         }
     }

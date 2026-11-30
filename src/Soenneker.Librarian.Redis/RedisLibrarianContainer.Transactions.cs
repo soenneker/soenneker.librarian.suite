@@ -12,41 +12,79 @@ namespace Soenneker.Librarian.Redis;
 
 public sealed partial class RedisLibrarianContainer
 {
-    private volatile bool _lastBatchSchemaWasEmpty;
+    private volatile string[]? _lastBatchSchema;
 
     internal RedisKey BatchDocument(string id) => Document(Id(id));
 
     internal const string PrepareBatchScript = """
         local function prepare(k, a, conditions, writes)
+            local paths = redis.call('SMEMBERS', KEYS[k + 1])
+            -- Empty schemas use exact document guards in the commit script.
+            if #paths == 0 then return {false, paths} end
+            local fields, rows, position
+            if #paths <= 128 then
+                fields = {}
+                for i, path in ipairs(paths) do
+                    if string.find(path, '[^A-Za-z0-9._%-]') then fields = nil; break end
+                    fields[i] = 'index:' .. path
+                end
+            end
+            if fields then
+                fields[#paths+1] = 'id'
+                rows = {}
+                if conditions > 0 then
+                    position = {}
+                    for i = 1, writes do position[KEYS[k + 1 + conditions + i]] = i end
+                end
+            end
             for i = 1, conditions do
-                local value = redis.call('HGET', KEYS[k + 1 + i], 'json')
+                local key = KEYS[k + 1 + i]
                 local p = a + (i - 1) * 2
+                local row = position and position[key]
+                local value
+                if row then
+                    fields[#paths+2] = 'json'
+                    local values = redis.call('HMGET', key, unpack(fields))
+                    value = values[#paths+2]
+                    -- Keep the identity decision under the same container version fence.
+                    values[#paths+1] = values[#paths+1] and 1 or 0
+                    values[#paths+2], fields[#paths+2] = nil, nil
+                    rows[row] = values
+                else
+                    value = redis.call('HGET', key, 'json')
+                end
                 if ARGV[p] == '0' then
                     if value ~= false then return {i} end
                 elseif value ~= ARGV[p + 1] then
                     return {i}
                 end
             end
-            local paths = redis.call('SMEMBERS', KEYS[k + 1])
-            local version = redis.call('GET', KEYS[k])
-            if #paths == 0 or #paths > 128 then return {version, paths} end
-            local fields = {}
-            for i, path in ipairs(paths) do
-                if string.find(path, '[^A-Za-z0-9._%-]') then return {version, paths} end
-                fields[i] = 'index:' .. path
-            end
-            local rows = {}
+            if not fields then return {false, paths} end
             for i = 1, writes do
-                rows[i] = redis.call('HMGET', KEYS[k + 1 + conditions + i], unpack(fields))
+                if not rows[i] then
+                    local values = redis.call('HMGET', KEYS[k + 1 + conditions + i], unpack(fields))
+                    values[#paths+1] = values[#paths+1] and 1 or 0
+                    rows[i] = values
+                end
             end
-            return {version, paths, rows}
+            return {false, paths, rows}
         end
         local snapshots, k, a = {}, 1, 1
+        local versionKeys, indexedRows = {}, {}
         while k <= #KEYS do
             local conditions, writes = tonumber(ARGV[a]), tonumber(ARGV[a+1])
-            snapshots[#snapshots + 1] = prepare(k, a + 2, conditions, writes)
+            local row = prepare(k, a + 2, conditions, writes)
+            snapshots[#snapshots + 1] = row
+            if row[2] and #row[2] > 0 then
+                versionKeys[#versionKeys+1] = KEYS[k]
+                indexedRows[#versionKeys] = row
+            end
             k = k + 2 + conditions + writes
             a = a + 2 + 2 * conditions
+        end
+        if #versionKeys > 0 then
+            local versions = redis.call('MGET', unpack(versionKeys))
+            for i, row in ipairs(indexedRows) do row[1] = versions[i] end
         end
         return snapshots
         """;
@@ -59,7 +97,46 @@ public sealed partial class RedisLibrarianContainer
         return result
         """;
 
-    internal bool NeedsBatchSnapshot(int writes, bool firstAttempt) => writes != 0 && !(firstAttempt && _lastBatchSchemaWasEmpty);
+    internal bool NeedsBatchSnapshot(int writes, bool firstAttempt) => writes != 0 && !(firstAttempt && _lastBatchSchema is { Length: 0 });
+
+    // For a guarded update the caller already supplied the old JSON. Propose its index
+    // deltas locally, then verify the schema, old fields and exact JSON inside the commit.
+    internal bool TryPrepareIndexedRow(LibrarianCondition[] conditions, LibrarianWrite[] writes, RedisBatchCommands commands)
+    {
+        if (_lastBatchSchema is not { Length: > 0 and <= 32 } paths || writes.Length != 1 || conditions.Length != 1 ||
+            conditions[0].ExpectedValue is not { } expected ||
+            conditions[0].Id != writes[0].Id)
+            return false;
+
+        ObjectDisposedException.ThrowIf(_disposed.Value, this);
+        LibrarianWrite write = writes[0];
+        var previous = new string?[paths.Length];
+        var next = new string?[paths.Length];
+        try
+        {
+            using JsonDocument old = JsonDocument.Parse(expected);
+            using JsonDocument? updated = write.Value is null ? null : JsonDocument.Parse(write.Value);
+            for (int i = 0; i < paths.Length; i++)
+            {
+                previous[i] = RedisIndexValue.Read(old.RootElement, paths[i]);
+                next[i] = updated is null ? null : RedisIndexValue.Read(updated.RootElement, paths[i]);
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or ArgumentException)
+        {
+            // The stored condition may already be false. Let the snapshot path check it first.
+            return false;
+        }
+
+        string id = Id(write.Id);
+        RedisKey document = Document(id);
+        string[] fields = Array.ConvertAll(paths, Field);
+        commands.IndexedRow(Schema, Version, document, expected, paths, fields, previous);
+        for (int i = 0; i < paths.Length; i++)
+            AddIndexChange(commands, document, id, paths[i], fields[i], previous[i], next[i], write.Value is null);
+        commands.Write(document, Ids, id, write.Id, write.Value, hasId: true);
+        return true;
+    }
 
     internal void AppendBatchRead(List<RedisKey> keys, List<RedisValue> arguments,
         LibrarianCondition[] conditions, LibrarianWrite[] writes)
@@ -101,7 +178,7 @@ public sealed partial class RedisLibrarianContainer
         }
         var version = (RedisValue)parts[0];
         var paths = (string[])parts[1]!;
-        _lastBatchSchemaWasEmpty = paths.Length == 0;
+        _lastBatchSchema = paths;
         if (paths.Length == 0)
             AddUnindexedWrites();
         else
@@ -138,8 +215,7 @@ public sealed partial class RedisLibrarianContainer
         var ids = new string[writes.Count];
         for (var i = 0; i < writes.Count; i++) documentKeys[i] = Document(ids[i] = Id(writes[i].Id));
         var fields = new RedisValue[paths.Length];
-        var sortFields = new string[paths.Length];
-        for (var i = 0; i < paths.Length; i++) { fields[i] = Field(paths[i]); sortFields[i] = SortField(paths[i]); }
+        for (var i = 0; i < paths.Length; i++) fields[i] = Field(paths[i]);
         RedisResult[] previous = snapshotFields ?? (paths.Length == 0 ? [] : (RedisResult[])(await store.ScriptEvaluateAsync(
             ReadIndexFieldsScript, documentKeys, fields).WaitAsync(token).NoSync())!);
         for (var i = 0; i < writes.Count; i++)
@@ -152,14 +228,21 @@ public sealed partial class RedisLibrarianContainer
             for (var j = 0; j < paths.Length; j++)
             {
                 string path = paths[j];
-                string? old = oldValues[j].IsNull ? null : (string?)oldValues[j];
+                string? old = (string?)oldValues[j];
                 string? next = json is null ? null : RedisIndexValue.Read(json.RootElement, path);
-                if (string.Equals(old, next, StringComparison.Ordinal)) continue;
-                commands.Index(documentKeys[i], Index(path), Distinct(path), Present(path),
-                    old is null ? default : Bucket(path, old), next is null ? default : Bucket(path, next),
-                    fields[j].ToString(), sortFields[j], id, old, next, deleting: write.Value is null);
+                AddIndexChange(commands, documentKeys[i], id, path, fields[j].ToString(), old, next, write.Value is null);
             }
-            commands.Write(documentKeys[i], Ids, id, write.Id, write.Value, revision);
+            bool? hasId = oldValues.Length > paths.Length ? (int)oldValues[paths.Length] == 1 : null;
+            commands.Write(documentKeys[i], Ids, id, write.Id, write.Value, revision, hasId);
         }
     }
+    private void AddIndexChange(RedisBatchCommands commands, RedisKey document, string id, string path, string field,
+        string? old, string? next, bool deleting)
+    {
+        if (old == next) return;
+        commands.Index(document, Index(path), _database.UseCompactStorage ? default : Distinct(path), Present(path),
+            old is null ? default : Bucket(path, old), next is null ? default : Bucket(path, next),
+            field, SortField(path), id, old, next, deleting);
+    }
+
 }

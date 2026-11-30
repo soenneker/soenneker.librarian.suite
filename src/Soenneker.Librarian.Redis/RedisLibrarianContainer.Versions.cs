@@ -70,7 +70,7 @@ public sealed partial class RedisLibrarianContainer
             if (value.IsNull) return false;
             var parts = (RedisResult[])value!;
             if ((string?)parts[3] != expected) return false;
-            var commands = new RedisBatchCommands();
+            var commands = new RedisBatchCommands(_database.UseCompactStorage);
             commands.Version(Version, (RedisValue)parts[0], changed: true);
             await PrepareWrites(store, [new LibrarianWrite("unused", id, document)], (string[])parts[1]!, commands, token, next);
             token.ThrowIfCancellationRequested();

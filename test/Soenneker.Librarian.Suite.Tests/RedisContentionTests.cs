@@ -13,6 +13,87 @@ namespace Soenneker.Librarian.Suite.Tests;
 public class RedisContentionTests
 {
     [Test]
+    public async Task Guarded_index_update_refreshes_a_schema_changed_by_another_host(CancellationToken ct)
+    {
+        await using var fixture = new RedisPersistenceFixture();
+        var rows = await fixture.Database.GetContainer("indexed", ct);
+        await rows.EnsureIndex("rank", ct);
+        const string first = """{"rank":1,"name":"old"}""";
+        const string second = """{"rank":2,"name":"new"}""";
+        await fixture.Database.Execute(new([new LibrarianWrite("indexed", "row", first)]), ct);
+        await using var other = fixture.CreateDatabase();
+        var remote = await other.GetContainer("indexed", ct);
+        await remote.EnsureIndex("name", ct);
+
+        var change = new LibrarianBatch([new("indexed", "row", second)], [new("indexed", "row", first)]);
+        if (!await fixture.Database.Execute(change, ct) || await fixture.Database.Execute(change, ct))
+            throw new Exception("The guarded update did not commit exactly once.");
+        if (await rows.CountByIndex("name", "old", ct) != 0 || await rows.CountByIndex("name", "new", ct) != 1 ||
+            await rows.CountByIndex("rank", 1, ct) != 0 || await rows.CountByIndex("rank", 2, ct) != 1)
+            throw new Exception("A refreshed index lost its membership change.");
+    }
+
+    [Test]
+    public async Task Missing_document_guards_across_chunks_reject_the_whole_batch(CancellationToken ct)
+    {
+        await using var fixture = new RedisPersistenceFixture();
+        var rows = await fixture.Database.GetContainer("guarded", ct);
+        var guards = new LibrarianCondition[80];
+        for (int i = 0; i < guards.Length; i++)
+            guards[i] = new("guarded", "row" + i, null);
+
+        var batch = new LibrarianBatch([new("guarded", "saved", "{}")], guards);
+        await rows.AddItem("row79", "{}", ct);
+        if (await fixture.Database.Execute(batch, ct) || await rows.GetItem("saved", ct) is not null)
+            throw new Exception("A failed guard in the second chunk allowed a write.");
+        await rows.DeleteItem("row79", ct);
+        if (!await fixture.Database.Execute(batch, ct) || await rows.GetItem("saved", ct) != "{}")
+            throw new Exception("The valid retry failed to commit.");
+    }
+
+    [Test]
+    public async Task Hash_field_guards_cover_the_entire_document_batch(CancellationToken ct)
+    {
+        await using var fixture = new RedisPersistenceFixture();
+        var execute = fixture.Database.CreateHashBatchExecutor("control");
+        var docs = await fixture.Database.GetContainer("docs", ct);
+        var writes = new LibrarianWrite[132];
+        var guards = new LibrarianCondition[131];
+        for (int i = 0; i < guards.Length; i++)
+        {
+            writes[i] = new("control", "Field" + i, "");
+            guards[i] = new("control", "field" + i, "");
+        }
+        writes[^1] = new("docs", "row", "{}");
+        if (!await execute(new(writes), ct)) throw new Exception("Initial hash batch failed.");
+        var changes = new LibrarianWrite[] { new("control", "Field0", null), new("control", "other", "1"), new("docs", "row", "null") };
+        guards[^1] = new("control", "FIELD130", null);
+        if (await execute(new(changes, guards), ct) || await docs.GetItem("row", ct) != "{}")
+            throw new Exception("A late field conflict committed document changes.");
+        guards[^1] = new("control", "FIELD130", "");
+        if (!await execute(new(changes, guards), ct) || await docs.GetItem("row", ct) != "null" ||
+            !await execute(new([], [new("control", "field0", null), new("control", "OTHER", "1")]), ct))
+            throw new Exception("Conditional hash updates or deletion failed.");
+    }
+
+    [Test]
+    public async Task Conditional_indexed_updates_preserve_original_ids_and_membership(CancellationToken ct)
+    {
+        await using var fixture = new RedisPersistenceFixture();
+        var rows = await fixture.Database.GetContainer("items", ct);
+        await rows.EnsureIndex("rank", ct);
+        const string initial = "{\"rank\":1}", updated = "{\"rank\":2}";
+        await rows.AddItem("Original", initial, ct);
+        var batch = new LibrarianBatch([new("items", "ORIGINAL", updated), new("items", "Created", updated)],
+            [new("items", "original", initial), new("items", "created", null)]);
+        if (!await fixture.Database.Execute(batch, ct)) throw new Exception("Conditional update and insert were rejected.");
+        var ids = await rows.GetAllIds(ct);
+        if (ids.Count != 2 || !ids.Contains("Original") || !ids.Contains("Created") ||
+            await rows.CountByIndex("rank", 1, ct) != 0 || await rows.CountByIndex("rank", 2, ct) != 2)
+            throw new Exception("The indexed batch changed an existing ID or lost index membership.");
+    }
+
+    [Test]
     public async Task A_conflict_in_the_last_preparation_group_rejects_all_container_writes(CancellationToken ct)
     {
         await using var fixture = new RedisPersistenceFixture();

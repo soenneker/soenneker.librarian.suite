@@ -1,0 +1,5 @@
+<Project>
+  <PropertyGroup>
+    <LibrarianRedisHashBatches>true</LibrarianRedisHashBatches>
+  </PropertyGroup>
+</Project>

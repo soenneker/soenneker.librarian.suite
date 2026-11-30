@@ -1,29 +1,95 @@
 using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
+using Soenneker.Librarian.Abstractions.Transactions;
 using StackExchange.Redis;
 
 namespace Soenneker.Librarian.Redis;
 
 // All keys are explicit KEYS arguments and share the database's Redis Cluster hash tag.
-internal sealed class RedisBatchCommands
+internal sealed class RedisBatchCommands(bool compactStorage)
 {
     private const string Script = """
         local p = 1
         local guards = tonumber(ARGV[p])
+        local absent
+        local emptyKeys, emptyKinds, versionKeys, versions
         p = p + 1
         for i = 1, guards do
             local key, kind, expected = KEYS[tonumber(ARGV[p])], ARGV[p + 1], ARGV[p + 2]
-            if kind == 'schema-empty' then
-                if redis.call('SCARD', key) ~= 0 then return 0 end
-            elseif kind == 'missing' or kind == 'value' then
+            if kind == 'indexed-row' then
+                local n = tonumber(expected)
+                local paths = redis.call('SMEMBERS', key)
+                if #paths ~= n then return 0 end
+                local doc = KEYS[tonumber(ARGV[p+3])]
+                local fields = {'json', 'id'}
+                for j = 1, n do
+                    local i = p+5+(j-1)*3
+                    if paths[j] ~= ARGV[i] then return 0 end
+                    fields[j+2] = ARGV[i+1]
+                end
+                local row = redis.call('HMGET', doc, unpack(fields))
+                if row[1] ~= ARGV[p+4] then return -1 end
+                if not row[2] then return 0 end
+                for j = 1, n do
+                    if (row[j+2] or '') ~= ARGV[p+7+(j-1)*3] then return 0 end
+                end
+                p = p + 2 + 3*n
+            elseif kind == 'hash' then
+                local n = tonumber(expected)
+                local actual = redis.call('HMGET', key, unpack(ARGV, p+3, p+2+n))
+                local value = p+3+n
+                for j = 1, n do
+                    if ARGV[value] == '0' then
+                        if actual[j] ~= false then return -1 end
+                    elseif actual[j] ~= ARGV[value+1] then return -1 end
+                    value = value + 2
+                end
+                p = p + 3*n
+            elseif kind == 'schema-empty' or kind == 'missing' then
+                emptyKeys = emptyKeys or {}
+                emptyKinds = emptyKinds or {}
+                emptyKeys[#emptyKeys+1] = key
+                emptyKinds[#emptyKeys] = kind
+            elseif kind == 'value' then
                 local actual = redis.call('HGET', key, 'json')
-                if (kind == 'missing' and actual ~= false) or (kind == 'value' and actual ~= expected) then return -1 end
+                if actual ~= expected then return -1 end
+            elseif kind == '0' then
+                -- GET also rejects a malformed version key before any writes.
+                if redis.call('GET', key) ~= false then return 0 end
             else
-                local actual = redis.call('GET', key)
-                if (kind == '0' and actual ~= false) or (kind == '1' and actual ~= expected) then return 0 end
+                versionKeys = versionKeys or {}
+                versions = versions or {}
+                versionKeys[#versionKeys+1] = key
+                versions[#versionKeys] = expected
             end
             p = p + 3
+        end
+        if emptyKeys then
+            for first = 1, #emptyKeys, 64 do
+                local last = math.min(first+63, #emptyKeys)
+                -- Redis removes empty sets. In the common case one EXISTS proves
+                -- both the empty schemas and the missing documents.
+                local allMissing = redis.call('EXISTS', unpack(emptyKeys, first, last)) == 0
+                for j = first, last do
+                    local key = emptyKeys[j]
+                    if emptyKinds[j] == 'schema-empty' then
+                        if not allMissing and redis.call('SCARD', key) ~= 0 then return 0 end
+                    elseif allMissing or redis.call('EXISTS', key) == 0 then
+                        absent = absent or {}
+                        absent[key] = true
+                    elseif redis.call('HGET', key, 'json') ~= false then return -1 end
+                end
+            end
+        end
+        if versionKeys then
+            for first = 1, #versionKeys, 64 do
+                local last = math.min(first+63, #versionKeys)
+                local actual = redis.call('MGET', unpack(versionKeys, first, last))
+                for j = first, last do
+                    if actual[j-first+1] ~= versions[j] then return 0 end
+                end
+            end
         end
         -- Index deltas for a row precede its put/delete. Fold its hash field
         -- changes into the row write and bound Lua unpack even for wide schemas.
@@ -31,9 +97,19 @@ internal sealed class RedisBatchCommands
         while p <= #ARGV do
             local op = ARGV[p]
             p = p + 1
-            if op == 'put' then
+            if op == 'hash-set' or op == 'hash-delete' then
+                local key, n = KEYS[tonumber(ARGV[p])], tonumber(ARGV[p+1])
+                redis.call(op == 'hash-set' and 'HSET' or 'HDEL', key, unpack(ARGV, p+2, p+1+n))
+                p = p + 2 + n
+            elseif op == 'put' or op == 'insert' or op == 'update' then
                 local document, ids = KEYS[tonumber(ARGV[p])], KEYS[tonumber(ARGV[p + 1])]
                 if removed then redis.call('HDEL', document, unpack(removed)) end
+                if op == 'put' and absent and absent[document] then op = 'insert' end
+                if op == 'insert' then
+                    fields = fields or {}
+                    fields[#fields+1] = 'id'
+                    fields[#fields+1] = ARGV[p+3]
+                end
                 local added
                 if fields then
                     fields[#fields+1] = 'json'
@@ -47,7 +123,7 @@ internal sealed class RedisBatchCommands
                 fields, removed = nil, nil
                 -- A new row always adds its json field. An overwrite which adds
                 -- no fields already has its original ID and container membership.
-                if added > 0 and redis.call('HSETNX', document, 'id', ARGV[p + 3]) == 1 then
+                if op == 'insert' or (op == 'put' and added > 0 and redis.call('HSETNX', document, 'id', ARGV[p + 3]) == 1) then
                     redis.call('SADD', ids, ARGV[p + 2])
                 end
                 p = p + 6
@@ -58,13 +134,14 @@ internal sealed class RedisBatchCommands
                 p = p + 3
             elseif op == 'index' or op == 'drop-index' then
                 local document = KEYS[tonumber(ARGV[p])]
-                local index, distinct, present = KEYS[tonumber(ARGV[p + 1])], KEYS[tonumber(ARGV[p + 2])], KEYS[tonumber(ARGV[p + 3])]
+                local index, present = KEYS[tonumber(ARGV[p + 1])], KEYS[tonumber(ARGV[p + 3])]
+                local distinct = KEYS[tonumber(ARGV[p + 2])]
                 local field, sortField, id, old, next = ARGV[p + 6], ARGV[p + 7], ARGV[p + 8], ARGV[p + 9], ARGV[p + 10]
                 if old ~= '' then
                     local bucket = KEYS[tonumber(ARGV[p + 4])]
                     redis.call('ZREM', index, old .. '!' .. id)
                     redis.call('SREM', bucket, id)
-                    if redis.call('SCARD', bucket) == 0 then redis.call('ZREM', distinct, old) end
+                    if distinct and redis.call('SCARD', bucket) == 0 then redis.call('ZREM', distinct, old) end
                 end
                 if next == '' then
                     if op ~= 'drop-index' then
@@ -83,11 +160,20 @@ internal sealed class RedisBatchCommands
                     fields[#fields+1] = member
                     if #fields >= 128 then redis.call('HSET', document, unpack(fields)); fields = nil end
                     redis.call('ZADD', index, 0, member)
-                    redis.call('ZADD', distinct, 0, next)
+                    if distinct then redis.call('ZADD', distinct, 0, next) end
                     redis.call('SADD', KEYS[tonumber(ARGV[p + 5])], id)
                     if old == '' then redis.call('SADD', present, id) end
                 end
                 p = p + 11
+            elseif op == 'versions' then
+                local revision, n = ARGV[p], tonumber(ARGV[p+1])
+                local pairs = {}
+                for j = 1, n do
+                    pairs[2*j-1] = KEYS[tonumber(ARGV[p+1+j])]
+                    pairs[2*j] = revision
+                end
+                redis.call('MSET', unpack(pairs))
+                p = p + 2 + n
             elseif op == 'version' then
                 redis.call('INCR', KEYS[tonumber(ARGV[p])])
                 p = p + 1
@@ -100,6 +186,54 @@ internal sealed class RedisBatchCommands
     private readonly Dictionary<RedisKey, int> _keyIndexes = [];
     private readonly List<RedisValue> _guards = [];
     private readonly List<RedisValue> _commands = [];
+    private int _guardCount;
+    private List<int>? _versionKeys;
+
+    private void ChangeVersion(int key)
+    {
+        if (compactStorage)
+            (_versionKeys ??= []).Add(key);
+        else
+        {
+            _commands.Add("version");
+            _commands.Add(key);
+        }
+    }
+
+    internal void HashFields(RedisKey key, LibrarianCondition[] conditions, LibrarianWrite[] writes)
+    {
+        int index = Key(key);
+        for (int start = 0; start < conditions.Length; start += 64)
+        {
+            int count = Math.Min(64, conditions.Length - start);
+            _guards.Add(index);
+            _guards.Add("hash");
+            _guards.Add(count);
+            for (int j = start; j < start + count; j++) _guards.Add(conditions[j].Id.ToUpperInvariant());
+            for (int j = start; j < start + count; j++)
+            {
+                string? expected = conditions[j].ExpectedValue;
+                _guards.Add(expected is null ? "0" : "1");
+                _guards.Add(expected ?? "");
+            }
+            _guardCount++;
+        }
+        for (int i = 0; i < writes.Length;)
+        {
+            bool remove = writes[i].Value is null;
+            _commands.Add(remove ? "hash-delete" : "hash-set");
+            _commands.Add(index);
+            int count = _commands.Count;
+            _commands.Add(0);
+            do
+            {
+                var write = writes[i++];
+                _commands.Add(write.Id.ToUpperInvariant());
+                if (!remove) _commands.Add(write.Value!);
+            } while (i < writes.Length && (writes[i].Value is null) == remove && _commands.Count - count < 128);
+            _commands[count] = _commands.Count - count - 1;
+        }
+    }
 
     private int Key(RedisKey key)
     {
@@ -110,17 +244,37 @@ internal sealed class RedisBatchCommands
         return index;
     }
 
+    internal void IndexedRow(RedisKey schema, RedisKey version, RedisKey document, string expected,
+        string[] paths, string[] fields, string?[] previous)
+    {
+        _guardCount++;
+        _guards.Add(Key(schema));
+        _guards.Add("indexed-row");
+        _guards.Add(paths.Length);
+        _guards.Add(Key(document));
+        _guards.Add(expected);
+        for (int i = 0; i < paths.Length; i++)
+        {
+            _guards.Add(paths[i]);
+            _guards.Add(fields[i]);
+            _guards.Add(previous[i] ?? "");
+        }
+        ChangeVersion(Key(version));
+    }
+
     internal void Version(RedisKey key, RedisValue expected, bool changed)
     {
         int index = Key(key);
+        _guardCount++;
         _guards.Add(index);
         _guards.Add(expected.IsNull ? "0" : "1");
         _guards.Add(expected.IsNull ? "" : expected);
-        if (changed) { _commands.Add("version"); _commands.Add(index); }
+        if (changed) ChangeVersion(index);
     }
 
     internal void Condition(RedisKey key, string? expected)
     {
+        _guardCount++;
         _guards.Add(Key(key));
         _guards.Add(expected is null ? "missing" : "value");
         _guards.Add(expected ?? "");
@@ -128,16 +282,16 @@ internal sealed class RedisBatchCommands
 
     internal void UnindexedWrite(RedisKey schema, RedisKey version)
     {
+        _guardCount++;
         _guards.Add(Key(schema));
         _guards.Add("schema-empty");
         _guards.Add("");
-        _commands.Add("version");
-        _commands.Add(Key(version));
+        ChangeVersion(Key(version));
     }
 
-    internal void Write(RedisKey document, RedisKey ids, string normalized, string id, string? value, string? revision = null)
+    internal void Write(RedisKey document, RedisKey ids, string normalized, string id, string? value, string? revision = null, bool? hasId = null)
     {
-        _commands.Add(value is null ? "delete" : "put");
+        _commands.Add(value is null ? "delete" : hasId switch { true => "update", false => "insert", null => "put" });
         _commands.Add(Key(document));
         _commands.Add(Key(ids));
         _commands.Add(normalized);
@@ -150,7 +304,7 @@ internal sealed class RedisBatchCommands
         _commands.Add(deleting ? "drop-index" : "index");
         _commands.Add(Key(document));
         _commands.Add(Key(index));
-        _commands.Add(Key(distinct));
+        _commands.Add(compactStorage ? 0 : Key(distinct));
         _commands.Add(Key(present));
         _commands.Add(old is null ? 0 : Key(oldBucket));
         _commands.Add(next is null ? 0 : Key(newBucket));
@@ -163,8 +317,20 @@ internal sealed class RedisBatchCommands
 
     internal Task<RedisResult> Execute(IDatabase store)
     {
+        if (_versionKeys is { } keys)
+        {
+            string revision = Guid.NewGuid().ToString("N");
+            for (int offset = 0; offset < keys.Count; offset += 64)
+            {
+                int count = Math.Min(keys.Count - offset, 64);
+                _commands.Add("versions");
+                _commands.Add(revision);
+                _commands.Add(count);
+                for (int j = 0; j < count; j++) _commands.Add(keys[offset + j]);
+            }
+        }
         var arguments = new RedisValue[1 + _guards.Count + _commands.Count];
-        arguments[0] = _guards.Count / 3;
+        arguments[0] = _guardCount;
         _guards.CopyTo(arguments, 1);
         _commands.CopyTo(arguments, 1 + _guards.Count);
         return store.ScriptEvaluateAsync(Script, _keys.ToArray(), arguments);
