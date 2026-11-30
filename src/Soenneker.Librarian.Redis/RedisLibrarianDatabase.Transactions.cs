@@ -36,7 +36,7 @@ public sealed partial class RedisLibrarianDatabase
         """;
 
     public ValueTask<bool> Execute(LibrarianBatch batch, CancellationToken cancellationToken = default) =>
-        Execute(batch, null, cancellationToken);
+        Execute(batch, null, [], cancellationToken);
 
     /// <summary>Creates a batch executor that treats addresses in the named collection as case-insensitive
     /// fields of a single Redis hash. These fields live separately from regular Librarian documents.
@@ -44,10 +44,30 @@ public sealed partial class RedisLibrarianDatabase
     public Func<LibrarianBatch, CancellationToken, ValueTask<bool>> CreateHashBatchExecutor(string collection)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(collection);
-        return (batch, token) => Execute(batch, collection, token);
+        return (batch, token) => Execute(batch, collection, [], token);
     }
 
-    private async ValueTask<bool> Execute(LibrarianBatch batch, string? hashCollection, CancellationToken cancellationToken)
+    /// <summary>Applies counter increments and hash-field writes atomically with the guarded document batch.
+    /// Each counter has one absolute expiry shared by its slots. Use the same expiry for every increment of a named counter.</summary>
+    public ValueTask<bool> ExecuteCounterBatch(LibrarianBatch batch, string hashCollection, ReadOnlySpan<RedisCounterIncrement> increments,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(hashCollection);
+        foreach (var increment in increments)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(increment.Name);
+            ArgumentOutOfRangeException.ThrowIfNegative(increment.Slot);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(increment.Slot, 65535);
+            ArgumentOutOfRangeException.ThrowIfLessThan(increment.Amount, 1);
+            ArgumentOutOfRangeException.ThrowIfLessThan(increment.ExpiresAtUnixMilliseconds, 1);
+        }
+        return Execute(batch, hashCollection, increments.ToArray(), cancellationToken);
+    }
+
+    /// <summary>Returns the Redis string key used by a named batch counter.</summary>
+    public RedisKey GetCounterKey(string name) => StoragePrefix + ":counters:" + RedisIndexValue.KeySegment(name);
+
+    private async ValueTask<bool> Execute(LibrarianBatch batch, string? hashCollection, RedisCounterIncrement[] increments, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(batch);
         batch.ValidateConcurrency(supportsVersions: false);
@@ -58,7 +78,7 @@ public sealed partial class RedisLibrarianDatabase
         using (await _gate.Lock(cancellationToken).NoSync())
         {
             ObjectDisposedException.ThrowIf(_disposed.Value, this);
-            if (names.Length == 0) return true;
+            if (names.Length == 0 && increments.Length == 0) return true;
             foreach (string name in names)
             {
                 if (!_containers.TryGetValue(name, out var container))
@@ -71,7 +91,7 @@ public sealed partial class RedisLibrarianDatabase
         {
             IDatabase store = await GetStore(cancellationToken).NoSync();
             bool usesHash = hashCollection is not null && containers.ContainsKey(hashCollection);
-            if (batch.Writes.Count == 0 && !usesHash)
+            if (batch.Writes.Count == 0 && !usesHash && increments.Length == 0)
             {
                 var keys = new RedisKey[batch.Conditions.Count];
                 var values = new RedisValue[keys.Length * 2];
@@ -141,6 +161,8 @@ public sealed partial class RedisLibrarianDatabase
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
+                foreach (var increment in increments)
+                    commands.Increment(GetCounterKey(increment.Name), increment);
                 // Observe the commit outcome even if cancellation arrives after submission.
                 long outcome = (long)await commands.Execute(store).NoSync();
                 if (outcome == 1) return true;

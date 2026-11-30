@@ -165,6 +165,11 @@ internal sealed class RedisBatchCommands(bool compactStorage)
                     if old == '' then redis.call('SADD', present, id) end
                 end
                 p = p + 11
+            elseif op == 'increment' then
+                local key = KEYS[tonumber(ARGV[p])]
+                local result = redis.call('BITFIELD', key, 'INCRBY', 'i32', ARGV[p+1], ARGV[p+2])
+                if result[1] == tonumber(ARGV[p+2]) then redis.call('PEXPIREAT', key, ARGV[p+3]) end
+                p = p + 4
             elseif op == 'versions' then
                 local revision, n = ARGV[p], tonumber(ARGV[p+1])
                 local pairs = {}
@@ -313,6 +318,15 @@ internal sealed class RedisBatchCommands(bool compactStorage)
         _commands.Add(id);
         _commands.Add(old ?? "");
         _commands.Add(next ?? "");
+    }
+
+    internal void Increment(RedisKey key, RedisCounterIncrement increment)
+    {
+        _commands.Add("increment");
+        _commands.Add(Key(key));
+        _commands.Add(increment.Slot * 32);
+        _commands.Add(increment.Amount);
+        _commands.Add(increment.ExpiresAtUnixMilliseconds);
     }
 
     internal Task<RedisResult> Execute(IDatabase store)
