@@ -50,7 +50,7 @@ internal sealed class LocalQueryExecutor(Func<Expression, IEnumerable<object?>?>
             case nameof(Queryable.Concat): return input.Concat((IEnumerable<object?>)Evaluate(call.Arguments[1])!);
             case nameof(Queryable.Cast):
                 return input.Select(QueryTypes.Get(call.Method.GetGenericArguments()[0]).Cast);
-            case nameof(Queryable.OfType): return input.Where(value => value is not null && call.Method.GetGenericArguments()[0].IsInstanceOfType(value));
+            case nameof(Queryable.OfType): return input.Where(call.Method.GetGenericArguments()[0].IsInstanceOfType);
             case nameof(Queryable.Distinct):
                 if (call.Arguments.Count != 1) throw Unsupported(name);
                 return input.Distinct(new QueryTypeEqualityComparer(QueryTypes.Get(call.Method.GetGenericArguments()[0])));
@@ -75,7 +75,16 @@ internal sealed class LocalQueryExecutor(Func<Expression, IEnumerable<object?>?>
             case nameof(Queryable.Contains):
                 if (call.Arguments.Count != 2) throw Unsupported(name);
                 object? match = Value(call.Arguments[1]);
-                return input.Any(value => QueryTypes.Get(call.Method.GetGenericArguments()[0]).Equal(value, match));
+                using (var items = input.GetEnumerator())
+                {
+                    if (!items.MoveNext()) return false;
+                    var equality = QueryTypes.Get(call.Method.GetGenericArguments()[0]).Equal;
+                    do
+                    {
+                        if (equality(items.Current, match)) return true;
+                    } while (items.MoveNext());
+                    return false;
+                }
             case nameof(Queryable.First):
             case nameof(Queryable.Single):
             case nameof(Queryable.Last):
