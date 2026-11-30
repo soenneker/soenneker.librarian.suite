@@ -42,6 +42,7 @@ public sealed partial class RedisLibrarianDatabase : ILibrarianDatabase
         ArgumentOutOfRangeException.ThrowIfLessThan(database, -1);
         ArgumentException.ThrowIfNullOrWhiteSpace(keyPrefix);
         StoragePrefix = RedisIndexValue.KeySegment(keyPrefix) + ":{" + RedisIndexValue.KeySegment(key) + "}:containers:";
+        _clockKey = StoragePrefix + "clock";
         _client = redisClient;
         _database = database;
     }
@@ -54,6 +55,7 @@ public sealed partial class RedisLibrarianDatabase : ILibrarianDatabase
         ArgumentNullException.ThrowIfNull(storeFactory);
         ArgumentException.ThrowIfNullOrWhiteSpace(keyPrefix);
         StoragePrefix = RedisIndexValue.KeySegment(keyPrefix) + ":{" + RedisIndexValue.KeySegment(key) + "}:containers:";
+        _clockKey = StoragePrefix + "clock";
         _storeFactory = storeFactory;
     }
 

@@ -92,19 +92,27 @@ public sealed partial class RedisLibrarianDatabase
                 for (int offset = 0; offset < names.Length; offset += pipelineSize)
                 {
                     int count = Math.Min(pipelineSize, names.Length - offset);
-                    if (count == 1)
+                    List<RedisKey>? keys = null;
+                    List<RedisValue>? args = null;
+                    var requested = new bool[count];
+                    for (int i = 0; i < count; i++)
                     {
-                        if (!await Prepare(offset).NoSync()) return false;
-                        continue;
+                        int j = offset + i;
+                        var container = containers[names[j]];
+                        if (!container.NeedsBatchSnapshot(writes[j].Length, attempt == 0)) continue;
+                        requested[i] = true;
+                        container.AppendBatchRead(keys ??= [], args ??= [], conditions[j], writes[j]);
                     }
-                    var preparations = new Task<bool>[count];
-                    for (int i = 0; i < count; i++) preparations[i] = Prepare(offset + i).AsTask();
-                    bool[] results = await Task.WhenAll(preparations).NoSync();
-                    if (Array.IndexOf(results, false) >= 0) return false;
+                    RedisResult[] snapshots = keys is null ? [] : (RedisResult[])(await store.ScriptEvaluateAsync(
+                        RedisLibrarianContainer.PrepareBatchScript, keys.ToArray(), args!.ToArray()).WaitAsync(cancellationToken).NoSync())!;
+                    int next = 0;
+                    for (int i = 0; i < count; i++)
+                    {
+                        int j = offset + i;
+                        if (!await containers[names[j]].PrepareBatch(store, conditions[j], writes[j], commands, cancellationToken,
+                                requested[i] ? snapshots[next++] : null).NoSync()) return false;
+                    }
                 }
-
-                ValueTask<bool> Prepare(int i) =>
-                    containers[names[i]].PrepareBatch(store, conditions[i], writes[i], commands, cancellationToken, firstAttempt: attempt == 0);
 
                 cancellationToken.ThrowIfCancellationRequested();
                 // Observe the commit outcome even if cancellation arrives after submission.

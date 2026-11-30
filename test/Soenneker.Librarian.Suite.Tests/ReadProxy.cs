@@ -19,7 +19,7 @@ public class ReadProxy : DispatchProxy
         {
             if (script.Contains("local members = redis.call(ARGV[2], KEYS[3]", StringComparison.Ordinal))
                 return After((Task<RedisResult>)result!, AfterRange);
-            if (script.Contains("local paths = redis.call('SMEMBERS', KEYS[2])", StringComparison.Ordinal))
+            if (script.Contains("local paths = redis.call('SMEMBERS'", StringComparison.Ordinal))
                 return After((Task<RedisResult>)result!, AfterBatchPrepare);
             if (script.Contains("local temporary = {}", StringComparison.Ordinal) ||
                 script.Contains("local items = redis.call(ARGV[1]", StringComparison.Ordinal))

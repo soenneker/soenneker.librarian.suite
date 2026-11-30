@@ -25,20 +25,38 @@ internal sealed class RedisBatchCommands
             end
             p = p + 3
         end
+        -- Index deltas for a row precede its put/delete. Fold its hash field
+        -- changes into the row write and bound Lua unpack even for wide schemas.
+        local fields, removed
         while p <= #ARGV do
             local op = ARGV[p]
             p = p + 1
             if op == 'put' then
                 local document, ids = KEYS[tonumber(ARGV[p])], KEYS[tonumber(ARGV[p + 1])]
-                redis.call('HSET', document, 'json', ARGV[p + 4], 'revision', ARGV[p + 5])
-                redis.call('HSETNX', document, 'id', ARGV[p + 3])
-                redis.call('SADD', ids, ARGV[p + 2])
+                if removed then redis.call('HDEL', document, unpack(removed)) end
+                local added
+                if fields then
+                    fields[#fields+1] = 'json'
+                    fields[#fields+1] = ARGV[p+4]
+                    fields[#fields+1] = 'revision'
+                    fields[#fields+1] = ARGV[p+5]
+                    added = redis.call('HSET', document, unpack(fields))
+                else
+                    added = redis.call('HSET', document, 'json', ARGV[p+4], 'revision', ARGV[p+5])
+                end
+                fields, removed = nil, nil
+                -- A new row always adds its json field. An overwrite which adds
+                -- no fields already has its original ID and container membership.
+                if added > 0 and redis.call('HSETNX', document, 'id', ARGV[p + 3]) == 1 then
+                    redis.call('SADD', ids, ARGV[p + 2])
+                end
                 p = p + 6
             elseif op == 'delete' then
+                fields, removed = nil, nil
                 redis.call('DEL', KEYS[tonumber(ARGV[p])])
                 redis.call('SREM', KEYS[tonumber(ARGV[p + 1])], ARGV[p + 2])
                 p = p + 3
-            elseif op == 'index' then
+            elseif op == 'index' or op == 'drop-index' then
                 local document = KEYS[tonumber(ARGV[p])]
                 local index, distinct, present = KEYS[tonumber(ARGV[p + 1])], KEYS[tonumber(ARGV[p + 2])], KEYS[tonumber(ARGV[p + 3])]
                 local field, sortField, id, old, next = ARGV[p + 6], ARGV[p + 7], ARGV[p + 8], ARGV[p + 9], ARGV[p + 10]
@@ -49,15 +67,25 @@ internal sealed class RedisBatchCommands
                     if redis.call('SCARD', bucket) == 0 then redis.call('ZREM', distinct, old) end
                 end
                 if next == '' then
-                    redis.call('HDEL', document, field, sortField)
+                    if op ~= 'drop-index' then
+                        removed = removed or {}
+                        removed[#removed+1] = field
+                        removed[#removed+1] = sortField
+                        if #removed >= 128 then redis.call('HDEL', document, unpack(removed)); removed = nil end
+                    end
                     redis.call('SREM', present, id)
                 else
                     local member = next .. '!' .. id
-                    redis.call('HSET', document, field, next, sortField, member)
+                    fields = fields or {}
+                    fields[#fields+1] = field
+                    fields[#fields+1] = next
+                    fields[#fields+1] = sortField
+                    fields[#fields+1] = member
+                    if #fields >= 128 then redis.call('HSET', document, unpack(fields)); fields = nil end
                     redis.call('ZADD', index, 0, member)
                     redis.call('ZADD', distinct, 0, next)
                     redis.call('SADD', KEYS[tonumber(ARGV[p + 5])], id)
-                    redis.call('SADD', present, id)
+                    if old == '' then redis.call('SADD', present, id) end
                 end
                 p = p + 11
             elseif op == 'version' then
@@ -117,9 +145,9 @@ internal sealed class RedisBatchCommands
     }
 
     internal void Index(RedisKey document, RedisKey index, RedisKey distinct, RedisKey present,
-        RedisKey oldBucket, RedisKey newBucket, string field, string sortField, string id, string? old, string? next)
+        RedisKey oldBucket, RedisKey newBucket, string field, string sortField, string id, string? old, string? next, bool deleting)
     {
-        _commands.Add("index");
+        _commands.Add(deleting ? "drop-index" : "index");
         _commands.Add(Key(document));
         _commands.Add(Key(index));
         _commands.Add(Key(distinct));

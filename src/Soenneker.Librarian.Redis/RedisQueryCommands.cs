@@ -11,6 +11,31 @@ internal sealed class RedisQueryCommands(string prefix)
     private const string Script = """
         local temporary = {}
         local count = tonumber(ARGV[6])
+        -- The last set need not be stored if pagination/counting is its only consumer.
+        local first = 9 + count
+        if count == 1 and ARGV[7 + count] == '0' and (first > #ARGV or ARGV[first+1] == ARGV[1]) then
+            local skip, take = tonumber(ARGV[3]), tonumber(ARGV[4])
+            local op, ids = ARGV[first], {}
+            if op == 'range' then
+                local key, lo, hi = KEYS[tonumber(ARGV[first+2])], ARGV[first+3], ARGV[first+4]
+                if ARGV[2] == '1' then
+                    return math.min(take, math.max(0, redis.call('ZLEXCOUNT', key, lo, hi) - skip))
+                end
+                ids = redis.call('ZRANGEBYLEX', key, lo, hi)
+                for i, member in ipairs(ids) do ids[i] = string.sub(member, string.find(member, '!', 1, true) + 1) end
+            elseif op then
+                local sources = {}
+                for i = 1, tonumber(ARGV[first+2]) do sources[i] = KEYS[tonumber(ARGV[first+2+i])] end
+                ids = redis.call(string.sub(op, 1, -6), unpack(sources))
+            end
+            if ARGV[2] == '1' then return math.min(take, math.max(0, #ids - skip)) end
+            table.sort(ids)
+            local page = {}
+            for i = skip + 1, math.min(#ids, skip + take) do
+                page[#page+1] = ARGV[5] == 'DESC' and ids[#ids-i+1] or ids[i]
+            end
+            return {redis.call('GET', KEYS[tonumber(ARGV[8+count])]), 0, page}
+        end
         for i = 1, count do temporary[i] = KEYS[tonumber(ARGV[6 + i])] end
         local function execute()
             local orderIndex = tonumber(ARGV[7 + count])

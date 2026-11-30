@@ -13,6 +13,59 @@ namespace Soenneker.Librarian.Suite.Tests;
 public class RedisContentionTests
 {
     [Test]
+    public async Task A_conflict_in_the_last_preparation_group_rejects_all_container_writes(CancellationToken ct)
+    {
+        await using var fixture = new RedisPersistenceFixture();
+        var writes = new LibrarianWrite[10];
+        var conditions = new LibrarianCondition[10];
+        for (int i = 0; i < writes.Length; i++)
+        {
+            string name = "group" + i;
+            var rows = await fixture.Database.GetContainer(name, ct);
+            await rows.EnsureIndex("key", ct);
+            writes[i] = new(name, "row", "{\"key\":1}");
+            conditions[i] = new(name, "row", null);
+        }
+        var last = await fixture.Database.GetContainer("group9", ct);
+        await last.AddItem("row", "{\"key\":0}", ct);
+        if (await fixture.Database.Execute(new LibrarianBatch(writes, conditions), ct))
+            throw new Exception("A late conflict committed the batch.");
+        var first = await fixture.Database.GetContainer("group0", ct);
+        if (await first.CountItems(ct) != 0) throw new Exception("An earlier group was partially written.");
+        await last.DeleteItem("row", ct);
+        if (!await fixture.Database.Execute(new LibrarianBatch(writes, conditions), ct) || await last.CountByIndex("key", 1, ct) != 1)
+            throw new Exception("The retry lost the indexed write in the last group.");
+    }
+
+    [Test]
+    public async Task Wide_index_updates_flush_all_fields_before_the_next_row(CancellationToken ct)
+    {
+        await using var fixture = new RedisPersistenceFixture();
+        var rows = await fixture.Database.GetContainer("wide", ct);
+        var fields = new System.Collections.Generic.Dictionary<string, int>();
+        for (int i = 0; i < 70; i++)
+        {
+            string path = "field" + i;
+            fields[path] = i;
+            await rows.EnsureIndex(path, ct);
+        }
+        string all = System.Text.Json.JsonSerializer.Serialize(fields);
+        var populate = new LibrarianBatch([new("wide", "first", all), new("wide", "second", "{}")]);
+        var swap = new LibrarianBatch([new("wide", "first", "{}"), new("wide", "second", all)]);
+        if (!await fixture.Database.Execute(populate, ct) || !await fixture.Database.Execute(swap, ct))
+            throw new Exception("Unconditional wide batch failed.");
+        foreach (var (path, value) in fields)
+        {
+            var matches = await rows.FindByIndex<System.Text.Json.JsonElement>(path, value, cancellationToken: ct);
+            if (matches.Items.Count != 1 || matches.Items[0].GetProperty(path).GetInt32() != value)
+                throw new Exception("A buffered index field was applied to the wrong row.");
+        }
+        if (!await fixture.Database.Execute(new LibrarianBatch([new("wide", "second", null)]), ct) ||
+            await rows.CountByIndex("field69", 69, ct) != 0)
+            throw new Exception("A buffered index entry survived deletion.");
+    }
+
+    [Test]
     [Arguments("name")]
     [Arguments("na:mé")]
     public async Task Prepared_batch_uses_the_right_old_index_fields_for_each_row(string path, CancellationToken ct)
