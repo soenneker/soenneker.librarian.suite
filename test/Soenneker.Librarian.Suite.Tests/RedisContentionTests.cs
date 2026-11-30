@@ -13,6 +13,64 @@ namespace Soenneker.Librarian.Suite.Tests;
 public class RedisContentionTests
 {
     [Test]
+    public async Task Compact_indexes_clear_repeated_and_distinct_buckets_across_pages(CancellationToken ct)
+    {
+        await using var fixture = new RedisPersistenceFixture();
+        IDatabase store = await fixture.GetStore();
+        await using var database = new RedisLibrarianDatabase(fixture.Key, _ => ValueTask.FromResult(store), fixture.KeyPrefix)
+            { UseCompactStorage = true };
+        var rows = await database.GetContainer("indexed", ct);
+        await rows.EnsureIndex("rank", ct);
+        for (int start = 0; start < 2400; start += 100)
+        {
+            var writes = new LibrarianWrite[100];
+            for (int i = 0; i < writes.Length; i++)
+            {
+                int id = start + i;
+                writes[i] = new("indexed", "id!" + id, $$"""{"rank":{{Math.Max(0, id - 200)}}}""");
+            }
+            if (!await database.Execute(new(writes), ct)) throw new Exception("An unconditional batch failed.");
+        }
+        if (await rows.CountByIndex("rank", 0, ct) != 201) throw new Exception("Repeated values lost bucket members.");
+        await rows.DeleteAllItems(ct);
+        string prefix = fixture.RedisPrefix + "indexed:";
+        IServer server = store.Multiplexer.GetServer(store.Multiplexer.GetEndPoints()[0]);
+        await foreach (var key in server.KeysAsync(store.Database, prefix + "bucket:*"))
+            throw new Exception($"Clearing the index left bucket {key}.");
+        if (await rows.CountItems(ct) != 0 || await rows.CountByIndex("rank", 2199, ct) != 0)
+            throw new Exception("The cleared index retained documents.");
+        await rows.AddItem("next", """{"rank":2199}""", ct);
+        if (await rows.CountByIndex("rank", 2199, ct) != 1) throw new Exception("The index was not reusable.");
+    }
+
+    [Test]
+    public async Task Compact_batch_changes_all_versions_only_when_guards_pass(CancellationToken ct)
+    {
+        await using var fixture = new RedisPersistenceFixture();
+        IDatabase store = await fixture.GetStore();
+        await using var database = new RedisLibrarianDatabase(fixture.Key, _ => ValueTask.FromResult(store), fixture.KeyPrefix)
+            { UseCompactStorage = true };
+        var writes = new LibrarianWrite[72];
+        var versions = new RedisKey[writes.Length];
+        for (int i = 0; i < writes.Length; i++)
+        {
+            writes[i] = new("group" + i, "row", "{}");
+            versions[i] = fixture.RedisPrefix + "group" + i + ":version";
+        }
+        var batch = new LibrarianBatch(writes);
+        if (!await database.Execute(batch, ct)) throw new Exception("Initial batch failed.");
+        RedisValue original = await store.StringGetAsync(versions[0]);
+        if (original.IsNull || await database.Execute(new(writes, [new("group71", "row", null)]), ct))
+            throw new Exception("The last container did not reject the batch.");
+        foreach (RedisValue version in await store.StringGetAsync(versions))
+            if (version != original) throw new Exception("A failed batch changed a version.");
+        if (!await database.Execute(batch, ct)) throw new Exception("The valid retry failed.");
+        RedisValue changed = await store.StringGetAsync(versions[0]);
+        foreach (RedisValue version in await store.StringGetAsync(versions))
+            if (version != changed || version == original) throw new Exception("The commit missed a container version.");
+    }
+
+    [Test]
     public async Task Guarded_index_update_refreshes_a_schema_changed_by_another_host(CancellationToken ct)
     {
         await using var fixture = new RedisPersistenceFixture();

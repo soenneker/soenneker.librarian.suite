@@ -32,9 +32,6 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
     private static string SortField(string path) => "sort:" + RedisIndexValue.KeySegment(path);
     private RedisKey Index(string path) => IndexedKey("index:", path);
     private RedisKey Distinct(string path) => IndexedKey("distinct:", path);
-    private Task ChangeVersion(ITransaction transaction) => _database.UseCompactStorage
-        ? transaction.StringSetAsync(Version, Guid.NewGuid().ToString("N"))
-        : transaction.StringIncrementAsync(Version);
     private RedisKey Present(string path) => IndexedKey("present:", path);
     private RedisKey Bucket(string path, string value) => IndexedKey("bucket:", path, value);
 
@@ -78,6 +75,10 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
         ArgumentNullException.ThrowIfNull(id);
         return RedisIndexValue.KeySegment(id.ToUpperInvariant());
     }
+
+    private Task ChangeVersion(ITransaction transaction) => _database.UseCompactStorage
+        ? transaction.StringSetAsync(Version, Guid.NewGuid().ToString("N"))
+        : transaction.StringIncrementAsync(Version);
 
     private ITransaction Transaction(IDatabase store, RedisValue version)
     {
@@ -204,15 +205,15 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
             {
                 RedisKey index = Index(path);
                 keys.Add(index);
+                keys.Add(Present(path));
                 if (!_database.UseCompactStorage)
                 {
                     RedisKey distinct = Distinct(path);
                     keys.Add(distinct);
                     foreach (RedisValue value in await store.SortedSetRangeByRankAsync(distinct).NoSync())
                         keys.Add(Bucket(path, value.ToString()));
+                    continue;
                 }
-                keys.Add(Present(path));
-                if (!_database.UseCompactStorage) continue;
                 string? lower = "-";
                 do
                 {
