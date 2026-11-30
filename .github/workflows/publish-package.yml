@@ -164,7 +164,7 @@ jobs:
           done
 
       - name: Publish to NuGet
-        uses: soenneker/nuget-resilient-publish@b1e581eb9174dc453bb4d67e41c997729b397277 # v4
+        uses: soenneker/nuget-resilient-publish@76add443754d7d632c651d14b38b7f0c6ec7eaf4 # v5
         with:
           api-key: ${{ secrets.nuget__token }}
           packages: 'artifacts/*.nupkg'
