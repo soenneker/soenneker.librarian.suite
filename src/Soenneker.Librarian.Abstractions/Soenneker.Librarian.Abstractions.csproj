@@ -45,8 +45,8 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Soenneker.Utils.Json" Version="11.0.2802" />
-        <PackageReference Include="Soenneker.Dtos.IdValuePair" Version="11.0.174" />
+        <PackageReference Include="Soenneker.Utils.Json" Version="11.0.2804" />
+        <PackageReference Include="Soenneker.Dtos.IdValuePair" Version="11.0.176" />
         <PackageReference Include="Soenneker.Documents.Document" Version="11.0.2771" />
         <PackageReference Include="Soenneker.Dtos.IdNamePair" Version="11.0.754" />
     </ItemGroup>
