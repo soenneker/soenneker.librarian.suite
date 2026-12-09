@@ -48,7 +48,7 @@
     <ItemGroup>
         <PackageReference Include="Microsoft.Extensions.Logging" Version="11.0.1" />
         <PackageReference Include="Soenneker.Asyncs.Semaphores" Version="11.0.46" />
-        <PackageReference Include="Soenneker.Redis.Client" Version="11.0.2423" />
+        <PackageReference Include="Soenneker.Redis.Client" Version="11.0.2424" />
         <ProjectReference Include="../Soenneker.Librarian.Abstractions/Soenneker.Librarian.Abstractions.csproj" />
     </ItemGroup>
   <ItemGroup>
