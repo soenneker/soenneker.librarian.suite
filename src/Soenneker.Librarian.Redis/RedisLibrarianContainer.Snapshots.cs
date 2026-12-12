@@ -57,16 +57,17 @@ public sealed partial class RedisLibrarianContainer
 
     private async ValueTask<RedisValue[]> ReadSetFields(IDatabase store, RedisKey set, string[] fields, CancellationToken token)
     {
+        bool includeIds = Array.IndexOf(fields, "#") >= 0;
+        string[] storedFields = includeIds ? Array.FindAll(fields, static field => field != "#") : fields;
         for (var attempt = 0; ; attempt++)
         {
             var snapshot = (RedisResult[])(await store.ScriptEvaluateAsync(MembersSnapshotScript, [Version, set])
                 .WaitAsync(token).NoSync())!;
             var ids = (string[])snapshot[1]!;
             Array.Sort(ids, StringComparer.Ordinal);
-            var storedFields = new List<string>();
-            foreach (string field in fields) if (field != "#") storedFields.Add(field);
-            RedisValue[]? values = await ReadFields(store, (RedisValue)snapshot[0], ids, storedFields.ToArray(), token).NoSync();
+            RedisValue[]? values = await ReadFields(store, (RedisValue)snapshot[0], ids, storedFields, token).NoSync();
             if (values is null) { await RetryIndexConflict(attempt, token).NoSync(); continue; }
+            if (!includeIds) return values;
             var result = new RedisValue[checked(ids.Length * fields.Length)];
             var source = 0;
             for (var i = 0; i < ids.Length; i++)

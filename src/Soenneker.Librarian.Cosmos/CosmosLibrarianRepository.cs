@@ -494,7 +494,7 @@ public abstract class CosmosLibrarianRepository<TDocument> : ICosmosRepository<T
         if (delayMs is null && query is not CosmosRepositoryQueryable<T>)
             return await LibrarianQueryableExtensions.ToList(query, cancellationToken);
         var result = new List<T>();
-        await ExecuteOnGetItemsPaged(query, async page =>
+        await ExecuteOnReadOnlyPages(query, async page =>
         {
             result.EnsureCapacity(result.Count + page.Count);
             result.AddRange(page);
@@ -605,15 +605,24 @@ public abstract class CosmosLibrarianRepository<TDocument> : ICosmosRepository<T
                 defaults?.ContinuationToken, resultTask, cancellationToken);
             return;
         }
+        // A contravariant read-only callback can consume the original page, including array-backed results.
+        var readOnly = resultTask as Func<IReadOnlyList<T>, ValueTask>;
         string? next = defaults?.ContinuationToken;
         do
         {
             cancellationToken.ThrowIfCancellationRequested();
             LibrarianPage<T> page = await query.ToPage(defaults?.PageSize ?? DataConstants.DefaultCosmosPageSize, next, cancellationToken);
-            await resultTask(page.Items as List<T> ?? page.Items.ToList());
+            if (readOnly is not null)
+                await readOnly(page.Items);
+            else
+                await resultTask(page.Items as List<T> ?? page.Items.ToList());
             next = page.ContinuationToken;
         } while (next is not null);
     }
+
+    /// <summary>Processes pages sequentially without requiring a mutable copy of each page.</summary>
+    public ValueTask ExecuteOnReadOnlyPages<T>(IQueryable<T> query, Func<IReadOnlyList<T>, ValueTask> resultTask,
+        CancellationToken cancellationToken = default) => ExecuteOnGetItemsPaged<T>(query, resultTask, cancellationToken);
 
     public virtual async ValueTask ExecuteOnGetAllPaged(int pageSize, Func<List<TDocument>, ValueTask> resultTask,
         CosmosReadOptions? readOptions = null, CancellationToken cancellationToken = default)

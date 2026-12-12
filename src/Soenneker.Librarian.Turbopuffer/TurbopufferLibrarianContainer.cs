@@ -56,7 +56,7 @@ internal sealed partial class TurbopufferLibrarianContainer(INamespaceService se
                 RankBy = RankBy.Attribute("id", RankByAttributeOrder.ASC),
                 TopK = take,
                 IncludeAttributes = new List<string>(includeDocument ? [DocumentAttribute, RevisionAttribute] : []),
-                Consistency = new NamespaceQueryParamsConsistency { Level = NamespaceQueryParamsConsistencyLevel.Strong }
+                Consistency = new NamespaceQueryParamsConsistencyStrong()
             }, token).ConfigureAwait(false);
             return response.Rows ?? throw new InvalidDataException("turbopuffer returned no rows collection.");
         }

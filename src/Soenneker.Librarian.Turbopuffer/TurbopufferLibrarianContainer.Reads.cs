@@ -44,7 +44,7 @@ internal sealed partial class TurbopufferLibrarianContainer
             NamespaceQueryResponse response = await service.Query(new NamespaceQueryParams
             {
                 AggregateBy = new Dictionary<string, AggregateBy> { ["count"] = AggregateBy.Count() },
-                Consistency = new NamespaceQueryParamsConsistency { Level = NamespaceQueryParamsConsistencyLevel.Strong }
+                Consistency = new NamespaceQueryParamsConsistencyStrong()
             }, cancellationToken).ConfigureAwait(false);
             if (response.Aggregations is null || !response.Aggregations.TryGetValue("count", out JsonElement count))
                 throw new InvalidDataException("turbopuffer returned no count aggregation.");

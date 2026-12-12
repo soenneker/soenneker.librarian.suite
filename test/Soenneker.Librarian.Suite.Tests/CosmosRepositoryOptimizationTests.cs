@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Linq.Expressions;
+using Soenneker.Librarian.Abstractions.Queries;
 using System.Net;
 using System.Text;
 using System.Threading;
@@ -19,6 +21,34 @@ namespace Soenneker.Librarian.Suite.Tests;
 
 public sealed class CosmosRepositoryOptimizationTests
 {
+    [Test]
+    public async Task Fallback_pages_preserve_read_only_arrays_and_mutable_list_ownership(CancellationToken cancellationToken)
+    {
+        await using var fixture = new CosmosRepositoryAdapterFixture();
+        var repository = fixture.Resolve<CosmosAdapterRepository>();
+        int[] rows = [1, 2];
+        var provider = new Mock<ILibrarianPagedQueryProvider>();
+        var query = new Mock<IQueryable<int>>();
+        query.SetupGet(q => q.Expression).Returns(Expression.Constant(rows));
+        query.SetupGet(q => q.Provider).Returns(provider.Object);
+        provider.Setup(p => p.ReadPage<int>(It.IsAny<Expression>(), It.IsAny<int>(), null, cancellationToken))
+            .ReturnsAsync(new LibrarianPage<int>(rows, null));
+
+        IReadOnlyList<int>? retained = null;
+        await repository.ExecuteOnReadOnlyPages(query.Object, page =>
+        {
+            retained = page;
+            return ValueTask.CompletedTask;
+        }, cancellationToken);
+        Check(ReferenceEquals(rows, retained), "Read-only callback received a copy.");
+        await repository.ExecuteOnGetItemsPaged(query.Object, page =>
+        {
+            page.Clear();
+            return ValueTask.CompletedTask;
+        }, cancellationToken);
+        Check(rows.SequenceEqual([1, 2]), "Mutable page callback changed the source.");
+    }
+
     private static ResponseMessage Response(HttpStatusCode status, string? json = null, string? etag = null)
     {
         var response = new ResponseMessage(status);
