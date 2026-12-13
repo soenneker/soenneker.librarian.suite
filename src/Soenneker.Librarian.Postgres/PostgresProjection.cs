@@ -16,15 +16,15 @@ public sealed class PostgresProjection
     internal bool Scalar { get; private set; }
     internal Type ResultType { get; private set; } = null!;
     public Func<string?[], object?> Materialize { get; private set; } = null!;
-    private PostgresLambda _selector = null!;
+    private PostgresLambda _selector;
 
     internal static PostgresProjection Create(PostgresLambda selector)
     {
         var projection = new PostgresProjection { ResultType = selector.ReturnType, _selector = selector };
-        ParameterExpression row = Expression.Parameter(typeof(string[]), "row");
+        ParameterExpression? row = null;
         Expression Column(Expression value)
         {
-            var scalar = PostgresScalar.Create(value, selector.Parameters[0]);
+            var scalar = PostgresScalar.Create(value, selector.Parameter);
             string path = scalar.Path ?? "";
             if (scalar.Path is not null) PostgresIndexValue.ValidatePath(path);
             Type type = Nullable.GetUnderlyingType(value.Type) ?? value.Type;
@@ -38,12 +38,11 @@ public sealed class PostgresProjection
             projection.Columns.Add((path, value.Type));
             projection.Expressions.Add(scalar);
             if (projection.Scalar) return value;
+            row ??= Expression.Parameter(typeof(string[]), "row");
             Expression column = Expression.ArrayIndex(row, Expression.Constant(index));
-            Expression<Func<string, Type, object?>> read = (json, resultType) => Read(json, resultType);
-            var call = (MethodCallExpression)read.Body;
             return Expression.Condition(Expression.Equal(column, Expression.Constant(null, typeof(string))),
                 Expression.Default(value.Type),
-                Expression.Convert(call.Update(null, [column, Expression.Constant(value.Type)]), value.Type));
+                Expression.Convert(ReadTemplate.Update(null, [column, Expression.Constant(value.Type)]), value.Type));
         }
 
         Expression body;
@@ -69,16 +68,19 @@ public sealed class PostgresProjection
         projection.Materialize = projection.Scalar
             ? values => values[0] is { } json ? Read(json, projection.ResultType) : QueryTypes.Get(projection.ResultType).Default
             : GeneratedQueryProjections.TryGet(selector.Body, projection.Columns, out var generated) ? generated
-            : Expression.Lambda<Func<string?[], object?>>(Expression.Convert(body, typeof(object)), row).Compile(preferInterpretation: true);
+            : Expression.Lambda<Func<string?[], object?>>(Expression.Convert(body, typeof(object)), row!).Compile(preferInterpretation: true);
         return projection;
     }
+
+    private static readonly MethodCallExpression ReadTemplate =
+        (MethodCallExpression)((Expression<Func<string, Type, object?>>)((json, type) => Read(json, type))).Body;
 
     private static object? Read(string json, Type type) =>
         LibrarianJson.Deserialize(json, type);
 
     internal PostgresLambda Rewrite(PostgresLambda expression)
     {
-        Expression body = new PostgresProjectionRewriter(expression.Parameters[0], _selector.Body).Visit(expression.Body)!;
-        return new PostgresLambda(body, _selector.Parameters);
+        Expression body = new PostgresProjectionRewriter(expression.Parameter, _selector.Body).Visit(expression.Body)!;
+        return new PostgresLambda(body, _selector.Parameter);
     }
 }

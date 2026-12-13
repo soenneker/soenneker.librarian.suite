@@ -35,11 +35,12 @@ public sealed partial class LibrarianContainer
     {
         ThrowIfDisposed();
         token.ThrowIfCancellationRequested();
-        if (write.Value is null && !_items.ContainsKey(write.Id)) return;
-        if (string.Equals(_items.GetValueOrDefault(write.Id), write.Value, StringComparison.Ordinal))
+        bool exists = _items.TryGetValue(write.Id, out string? current);
+        if (write.Value is null && !exists) return;
+        if (string.Equals(current, write.Value, StringComparison.Ordinal))
         {
             // Stage the version change until the batch commits, without rebuilding indexes.
-            state.Add(write.Id, new LibrarianPreparedWrite(write.Value, [], []));
+            state.Add(write.Id, new LibrarianPreparedWrite(write.Value, [], [], Unchanged: true));
             return;
         }
         IndexKey?[] keys = [];
@@ -83,7 +84,7 @@ public sealed partial class LibrarianContainer
             else
             {
                 _versions.Remove(id);
-                if (string.Equals(_items.GetValueOrDefault(id), write.Value, StringComparison.Ordinal)) continue;
+                if (write.Unchanged) continue;
                 changed = true;
                 _items[id] = write.Value;
                 ApplyIndexKeys(id, write.Keys);

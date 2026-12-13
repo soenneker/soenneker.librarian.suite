@@ -12,6 +12,7 @@ public sealed class LibrarianBatch
 {
     private readonly bool _requiresVersions;
     private const int LinearLimit = 8;
+    private const int StackLimit = 128;
 
     private static readonly IEqualityComparer<(string Container, string Id)> AddressComparer =
         EqualityComparer<(string Container, string Id)>.Create(
@@ -26,15 +27,15 @@ public sealed class LibrarianBatch
         LibrarianWrite[] writeArray = writes.ToArray();
         LibrarianCondition[] conditionArray = conditions?.ToArray() ?? [];
         int size = Math.Max(writeArray.Length, conditionArray.Length);
-        var addresses = size > LinearLimit ? new HashSet<(string Container, string Id)>(size, AddressComparer) : null;
+        var addresses = size > StackLimit ? new HashSet<(string Container, string Id)>(size, AddressComparer) : null;
+        // One-based indexes into the immutable copies, capped at 50% load.
+        Span<byte> slots = size is > LinearLimit and <= StackLimit ? stackalloc byte[StackLimit * 2] : [];
+        slots.Clear();
         for (int i = 0; i < writeArray.Length; i++)
         {
             LibrarianWrite write = writeArray[i];
             ArgumentNullException.ThrowIfNull(write);
-            Validate(write.Container, write.Id, addresses);
-            if (addresses is null)
-                for (int j = 0; j < i; j++)
-                    CheckDistinct(write.Container, write.Id, writeArray[j].Container, writeArray[j].Id);
+            Validate(write.Container, write.Id, writeArray, i, slots, addresses);
             _requiresVersions |= write.ExpectedVersion is not null || write.CreateOnly;
             if (write.ExpectedVersion is not null)
                 ArgumentException.ThrowIfNullOrWhiteSpace(write.ExpectedVersion);
@@ -44,14 +45,12 @@ public sealed class LibrarianBatch
         }
 
         addresses?.Clear();
+        slots.Clear();
         for (int i = 0; i < conditionArray.Length; i++)
         {
             LibrarianCondition condition = conditionArray[i];
             ArgumentNullException.ThrowIfNull(condition);
-            Validate(condition.Container, condition.Id, addresses);
-            if (addresses is null)
-                for (int j = 0; j < i; j++)
-                    CheckDistinct(condition.Container, condition.Id, conditionArray[j].Container, conditionArray[j].Id);
+            Validate(condition.Container, condition.Id, conditionArray, i, slots, addresses);
         }
 
         Writes = Array.AsReadOnly(writeArray);
@@ -74,17 +73,41 @@ public sealed class LibrarianBatch
             throw new NotSupportedException("This provider does not support versioned or create-only batch writes.");
     }
 
-    private static void CheckDistinct(string container, string id, string otherContainer, string otherId)
-    {
-        if (container == otherContainer && StringComparer.OrdinalIgnoreCase.Equals(id, otherId))
-            throw new ArgumentException($"Duplicate document '{id}' in container '{container}'.");
-    }
-
-    private static void Validate(string container, string id, HashSet<(string Container, string Id)>? addresses)
+    private static void Validate(string container, string id, object[] entries, int index, Span<byte> slots,
+        HashSet<(string Container, string Id)>? addresses)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(container);
         ArgumentNullException.ThrowIfNull(id);
-        if (addresses is not null && !addresses.Add((container, id)))
-            throw new ArgumentException($"Duplicate document '{id}' in container '{container}'.");
+        if (addresses is not null)
+        {
+            if (!addresses.Add((container, id))) Duplicate(container, id);
+            return;
+        }
+
+        if (slots.IsEmpty)
+        {
+            for (int j = 0; j < index; j++)
+                if (Matches(entries[j], container, id)) Duplicate(container, id);
+            return;
+        }
+
+        int slot = AddressComparer.GetHashCode((container, id)) & (slots.Length - 1);
+        while (slots[slot] != 0)
+        {
+            if (Matches(entries[slots[slot] - 1], container, id)) Duplicate(container, id);
+            slot = (slot + 1) & (slots.Length - 1);
+        }
+        slots[slot] = (byte)(index + 1);
     }
+
+    private static bool Matches(object entry, string container, string id)
+    {
+        if (entry is LibrarianWrite write)
+            return container == write.Container && StringComparer.OrdinalIgnoreCase.Equals(id, write.Id);
+        var condition = (LibrarianCondition)entry;
+        return container == condition.Container && StringComparer.OrdinalIgnoreCase.Equals(id, condition.Id);
+    }
+
+    private static void Duplicate(string container, string id) =>
+        throw new ArgumentException($"Duplicate document '{id}' in container '{container}'.");
 }

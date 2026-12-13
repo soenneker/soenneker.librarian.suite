@@ -50,8 +50,8 @@ public sealed class MemoryLibrarianDatabase(ILogger<MemoryLibrarianDatabase> log
         using (await _gate.Lock(cancellationToken).NoSync())
         {
             ObjectDisposedException.ThrowIf(_disposed.Value, this);
-            foreach (LibrarianWrite write in batch.Writes) GetOrCreateContainer(write.Container);
-            foreach (LibrarianCondition condition in batch.Conditions) GetOrCreateContainer(condition.Container);
+            for (int i = 0; i < batch.Writes.Count; i++) GetOrCreateContainer(batch.Writes[i].Container);
+            for (int i = 0; i < batch.Conditions.Count; i++) GetOrCreateContainer(batch.Conditions[i].Container);
             return await _batches.Execute(batch, _containers, cancellationToken: cancellationToken).NoSync();
         }
     }

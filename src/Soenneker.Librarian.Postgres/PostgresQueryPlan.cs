@@ -103,7 +103,7 @@ public sealed class PostgresQueryPlan
         if (secondary && Orders.Count == 0) throw Unsupported();
         if (!secondary) Orders.Clear();
         PostgresLambda order = Resolve(Lambda(call.Arguments[1]));
-        Orders.Add((Register(Path(order.Body, order.Parameters[0]) ?? throw Unsupported()),
+        Orders.Add((Register(Path(order.Body, order.Parameter) ?? throw Unsupported()),
             method is nameof(Queryable.OrderByDescending) or nameof(Queryable.ThenByDescending)));
     }
 
@@ -137,7 +137,7 @@ public sealed class PostgresQueryPlan
         if (call.Arguments.Count == 2)
         {
             PostgresLambda selector = Resolve(Lambda(call.Arguments[1]));
-            AggregateExpression = PostgresScalar.Create(selector.Body, selector.Parameters[0]);
+            AggregateExpression = PostgresScalar.Create(selector.Body, selector.Parameter);
             AggregatePath = AggregateExpression.Path;
             AggregateType = selector.ReturnType;
         }
@@ -154,7 +154,7 @@ public sealed class PostgresQueryPlan
     }
 
     private static PostgresLambda Lambda(Expression expression) => expression is UnaryExpression { NodeType: ExpressionType.Quote, Operand: LambdaExpression lambda }
-        && lambda.Parameters.Count == 1 ? new PostgresLambda(lambda.Body, [lambda.Parameters[0]]) : throw Unsupported();
+        && lambda.Parameters.Count == 1 ? new PostgresLambda(lambda.Body, lambda.Parameters[0]) : throw Unsupported();
 
     private PostgresLambda Resolve(PostgresLambda expression) => Projection?.Rewrite(expression) ?? expression;
 
@@ -176,7 +176,7 @@ public sealed class PostgresQueryPlan
 
     private void AddPredicate(PostgresLambda predicate, bool negate = false)
     {
-        PostgresQueryFilter next = Predicate(predicate.Body, predicate.Parameters[0]);
+        PostgresQueryFilter next = Predicate(predicate.Body, predicate.Parameter);
         if (negate) next = new PostgresQueryFilter("not", Left: next);
         _filter = _filter is null ? next : new PostgresQueryFilter("and", Left: _filter, Right: next);
     }

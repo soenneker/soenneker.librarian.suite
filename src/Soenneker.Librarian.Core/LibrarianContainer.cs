@@ -70,7 +70,7 @@ public sealed partial class LibrarianContainer : ILibrarianContainer
     private void InvalidateSnapshot()
     {
         SnapshotPending = true;
-        InvalidateSnapshot();
+        _queryScanSnapshot = null;
     }
 
     public async ValueTask<string> AddItem(string id, string item, CancellationToken cancellationToken = default)

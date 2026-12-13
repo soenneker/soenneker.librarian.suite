@@ -18,7 +18,7 @@ public sealed class RedisProjection
     internal static RedisProjection Create(LambdaExpression selector)
     {
         var projection = new RedisProjection { ResultType = selector.ReturnType };
-        ParameterExpression row = Expression.Parameter(typeof(string[]), "row");
+        ParameterExpression? row = null;
         Expression Column(Expression value)
         {
             string path = RedisQueryPlan.Path(value, selector.Parameters[0]) ?? throw RedisQueryPlan.Unsupported();
@@ -33,12 +33,11 @@ public sealed class RedisProjection
             int index = projection.Columns.Count;
             projection.Columns.Add((path, value.Type));
             if (projection.Scalar) return value;
+            row ??= Expression.Parameter(typeof(string[]), "row");
             Expression column = Expression.ArrayIndex(row, Expression.Constant(index));
-            Expression<Func<string, Type, object?>> read = (json, resultType) => Read(json, resultType);
-            var call = (MethodCallExpression)read.Body;
             return Expression.Condition(Expression.Equal(column, Expression.Constant(null, typeof(string))),
                 Expression.Default(value.Type),
-                Expression.Convert(call.Update(null, [column, Expression.Constant(value.Type)]), value.Type));
+                Expression.Convert(ReadTemplate.Update(null, [column, Expression.Constant(value.Type)]), value.Type));
         }
 
         Expression body;
@@ -64,9 +63,12 @@ public sealed class RedisProjection
         projection.Materialize = projection.Scalar
             ? values => values[0] is { } json ? Read(json, projection.ResultType) : QueryTypes.Get(projection.ResultType).Default
             : GeneratedQueryProjections.TryGet(selector.Body, projection.Columns, out var generated) ? generated
-            : Expression.Lambda<Func<string?[], object?>>(Expression.Convert(body, typeof(object)), row).Compile(preferInterpretation: true);
+            : Expression.Lambda<Func<string?[], object?>>(Expression.Convert(body, typeof(object)), row!).Compile(preferInterpretation: true);
         return projection;
     }
+
+    private static readonly MethodCallExpression ReadTemplate =
+        (MethodCallExpression)((Expression<Func<string, Type, object?>>)((json, type) => Read(json, type))).Body;
 
     private static object? Read(string json, Type type) =>
         LibrarianJson.Deserialize(json, type);

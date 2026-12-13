@@ -56,7 +56,10 @@ public abstract class SnapshotLibrarianDatabase(ILogger logger) : ILibrarianData
     {
         if (!_containers.TryGetValue(name, out LibrarianContainer? container))
         {
-            container = new LibrarianContainer(name, this, logger, _snapshot!.GetValueOrDefault(name), _batches.Gate, allowEmpty);
+            container = new LibrarianContainer(name, this, logger, _snapshot!.GetValueOrDefault(name), _batches.Gate, allowEmpty)
+            {
+                SnapshotPending = !_snapshot!.ContainsKey(name)
+            };
             _containers.Add(name, container);
         }
         return container;
@@ -119,10 +122,11 @@ public abstract class SnapshotLibrarianDatabase(ILogger logger) : ILibrarianData
         if (_snapshot is null) return;
         using (await _batches.Gate.Lock(token).NoSync())
         {
-            var snapshots = new Dictionary<string, List<IdValuePair>>(StringComparer.Ordinal);
+            Dictionary<string, List<IdValuePair>>? snapshots = null;
             foreach ((string name, LibrarianContainer container) in _containers)
-                snapshots.Add(name, container.SnapshotForBatch());
-            await Persist(snapshots, token).NoSync();
+                if (container.SnapshotPending)
+                    (snapshots ??= new(StringComparer.Ordinal)).Add(name, container.SnapshotForBatch());
+            if (snapshots is not null) await Persist(snapshots, token).NoSync();
         }
     }
 
@@ -131,10 +135,14 @@ public abstract class SnapshotLibrarianDatabase(ILogger logger) : ILibrarianData
         var next = new Dictionary<string, List<IdValuePair>>(_snapshot!, StringComparer.Ordinal);
         foreach ((string name, List<IdValuePair> items) in snapshots) next[name] = items;
         string json = JsonUtil.Serialize(next, SnapshotJsonContext.Default.Database);
-        if (string.Equals(json, _persistedJson, StringComparison.Ordinal)) return;
-        await WriteSnapshot(json, token).NoSync();
-        _snapshot = next;
-        _persistedJson = json;
+        if (!string.Equals(json, _persistedJson, StringComparison.Ordinal))
+        {
+            await WriteSnapshot(json, token).NoSync();
+            _snapshot = next;
+            _persistedJson = json;
+        }
+        // Still under the mutation gate. Failed writes leave all pending flags intact.
+        foreach (string name in snapshots.Keys) _containers[name].SnapshotPending = false;
     }
 
     public async ValueTask<bool> Execute(LibrarianBatch batch, CancellationToken cancellationToken = default)
@@ -145,9 +153,9 @@ public abstract class SnapshotLibrarianDatabase(ILogger logger) : ILibrarianData
         {
             ObjectDisposedException.ThrowIf(_disposed.Value, this);
             await Load(cancellationToken).NoSync();
-            foreach (LibrarianWrite write in batch.Writes) GetOrCreate(write.Container);
-            foreach (LibrarianCondition condition in batch.Conditions) GetOrCreate(condition.Container);
-            return await _batches.Execute(batch, _containers, Persist, cancellationToken).NoSync();
+            for (int i = 0; i < batch.Writes.Count; i++) GetOrCreate(batch.Writes[i].Container);
+            for (int i = 0; i < batch.Conditions.Count; i++) GetOrCreate(batch.Conditions[i].Container);
+            return await _batches.ExecuteCore(batch, _containers, Persist, cancellationToken, pendingOnly: true).NoSync();
         }
     }
 

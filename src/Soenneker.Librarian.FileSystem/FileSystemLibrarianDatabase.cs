@@ -224,8 +224,16 @@ public sealed class FileSystemLibrarianDatabase : ILibrarianDatabase
         using (await _saveGate.Lock(cancellationToken).NoSync())
         {
             ObjectDisposedException.ThrowIf(_disposed.Value, this);
-            foreach (string name in batch.Writes.Select(write => write.Container).Concat(batch.Conditions.Select(condition => condition.Container)).Distinct(StringComparer.Ordinal))
-                await _containers.Get(name, cancellationToken).NoSync();
+            for (int i = 0; i < batch.Writes.Count; i++)
+            {
+                string name = batch.Writes[i].Container;
+                if (!_loadedContainers.ContainsKey(name)) await _containers.Get(name, cancellationToken).NoSync();
+            }
+            for (int i = 0; i < batch.Conditions.Count; i++)
+            {
+                string name = batch.Conditions[i].Container;
+                if (!_loadedContainers.ContainsKey(name)) await _containers.Get(name, cancellationToken).NoSync();
+            }
             return await _batches.Execute(batch, _loadedContainers, PersistBatch, cancellationToken).NoSync();
         }
     }

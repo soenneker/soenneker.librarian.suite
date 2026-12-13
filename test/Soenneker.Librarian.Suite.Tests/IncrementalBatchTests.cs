@@ -49,6 +49,23 @@ public class IncrementalBatchTests
         Check(query.Count(row => row.Score == 1) == 1 && await items.CountByIndex("score", 1, cancellationToken: cancellationToken) == 1);
     }
 
+    [Test]
+    public async Task Ordinary_and_batch_writes_invalidate_issued_versions_even_for_identical_values(CancellationToken ct)
+    {
+        await using var fixture = new BatchFixture("memory");
+        var rows = await fixture.Database.GetContainer("items", ct);
+        await rows.AddItem("id", "same", ct);
+        var first = (await rows.GetItemWithVersion("id", ct))!;
+        await rows.UpdateItemStrict("ID", "same", ct);
+        Check(await rows.UpdateItemIfVersion("id", "stale", first.Version, ct) is null);
+        var second = (await rows.GetItemWithVersion("id", ct))!;
+        Check(await fixture.Database.Execute(new([new("items", "ID", "same")]), ct));
+        Check(!await rows.DeleteItemIfVersion("id", second.Version, ct));
+        var third = (await rows.GetItemWithVersion("id", ct))!;
+        Check(third.Version != first.Version && third.Version != second.Version);
+        Check(await rows.DeleteItemIfVersion("id", third.Version, ct));
+    }
+
     private static void Check(bool condition)
     {
         if (!condition) throw new InvalidOperationException("Incremental batch indexes are incorrect or were rebuilt.");

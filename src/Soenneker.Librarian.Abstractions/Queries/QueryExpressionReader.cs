@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Linq.Expressions;
 using System.Reflection;
 using System.Text.Json;
@@ -14,9 +13,15 @@ public static class QueryExpressionReader
     public static string? Path(Expression expression, ParameterExpression parameter, Func<NotSupportedException> unsupported)
     {
         Expression? root = expression;
-        while (root is MemberExpression access) root = access.Expression;
+        int depth = 0;
+        while (root is MemberExpression access)
+        {
+            depth++;
+            root = access.Expression;
+        }
         if (root != parameter) return null; // Captured values are not document members.
-        var segments = new Stack<string>();
+        if (depth == 0) return null;
+        string[]? segments = depth > 1 ? new string[depth] : null;
         while (expression is MemberExpression member)
         {
             if (member.Member is not PropertyInfo && member.Member is not FieldInfo) return null;
@@ -30,10 +35,11 @@ public static class QueryExpressionReader
             segment = Soenneker.Librarian.Abstractions.Serialization.LibrarianJson.PropertyName(
                 parent ?? member.Member.DeclaringType!, member.Member.Name, segment, parameter.Type);
             if (segment.Contains('.', StringComparison.Ordinal)) throw unsupported();
-            segments.Push(segment);
+            if (segments is null) return segment;
+            segments[--depth] = segment;
             expression = member.Expression!;
         }
-        return expression == parameter && segments.Count > 0 ? string.Join('.', segments) : null;
+        return string.Join('.', segments!);
     }
 
     /// <summary>Evaluates constants and captured values using the provider's unsupported-expression error.</summary>

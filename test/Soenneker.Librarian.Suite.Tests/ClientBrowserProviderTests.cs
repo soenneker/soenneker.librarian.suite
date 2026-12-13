@@ -77,6 +77,37 @@ public class ClientBrowserProviderTests
     }
 
     [Test]
+    public async Task Batch_merges_pending_changes_and_preserves_clean_containers_after_retry(CancellationToken ct)
+    {
+        var storage = new Dictionary<string, string>();
+        var runtime = new BrowserStorageRuntime(storage);
+        await using var modules = new ModuleImportUtil(runtime);
+        await using (var db = Open(0, modules))
+        {
+            var clean = await db.GetContainer("clean", ct);
+            var pending = await db.GetContainer("pending", ct);
+            await clean.AddItem("one", "preserved", ct);
+            await pending.AddItem("two", "original", ct);
+            await db.Save(ct);
+            var token = (await pending.GetItemWithVersion("two", ct))!.Version;
+            if (await pending.UpdateItemIfVersion("two", "changed", token, ct) is null)
+                throw new Exception("Version update failed.");
+            var batch = new LibrarianBatch([new("third", "three", "committed")]);
+            runtime.FailWrite = true;
+            try { await db.Execute(batch, ct); throw new Exception("Persistence failure ignored."); }
+            catch (JSException) { }
+            finally { runtime.FailWrite = false; }
+            if (!await db.Execute(batch, ct)) throw new Exception("Retry failed.");
+            await db.Discard();
+        }
+        await using var reopened = Open(0, modules);
+        if (await (await reopened.GetContainer("clean", ct)).GetItem("one", ct) != "preserved" ||
+            await (await reopened.GetContainer("pending", ct)).GetItem("two", ct) != "changed" ||
+            await (await reopened.GetContainer("third", ct)).GetItem("three", ct) != "committed")
+            throw new Exception("Incomplete snapshot after retry.");
+    }
+
+    [Test]
     public async Task Browser_backends_share_the_scoped_module_importer(CancellationToken cancellationToken)
     {
         var runtime = new BrowserStorageRuntime(new Dictionary<string, string>());
