@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Linq;
 using System.Linq.Expressions;
 using System.Threading;
@@ -149,6 +150,12 @@ internal sealed class LibrarianQueryProvider<T>(LibrarianContainer container) : 
     public async ValueTask<TResult> Execute<TResult>(Expression expression, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (ElementPlan(expression) is { } elementPlan)
+        {
+            var items = await container.QuerySnapshot<T>(elementPlan, cancellationToken).NoSync();
+            cancellationToken.ThrowIfCancellationRequested();
+            return (TResult)(object?)Element(items, ((MethodCallExpression)expression).Method.Name)!;
+        }
         expression = NormalizeProjectedPaging(NormalizeTerminal(NormalizeProjectedCount(expression)));
         if (CountPlan(expression) is { } countPlan)
         {
@@ -189,12 +196,12 @@ internal sealed class LibrarianQueryProvider<T>(LibrarianContainer container) : 
 
     private static Expression NormalizeProjection(Expression expression, bool removeProjection)
     {
-        List<MethodCallExpression>? pages = null;
+        int pageCount = 0;
         Expression source = expression;
         while (source is MethodCallExpression page && page.Method.DeclaringType == typeof(Queryable) &&
             page.Method.Name is nameof(Queryable.Skip) or nameof(Queryable.Take) && page.Arguments[1] is ConstantExpression { Value: int })
         {
-            (pages ??= new List<MethodCallExpression>()).Add(page);
+            pageCount++;
             source = page.Arguments[0];
         }
         if (source is not MethodCallExpression projection || projection.Method.DeclaringType != typeof(Queryable) ||
@@ -202,13 +209,28 @@ internal sealed class LibrarianQueryProvider<T>(LibrarianContainer container) : 
             projection.Arguments[1] is not UnaryExpression { Operand: LambdaExpression selector } ||
             selector.Parameters.Count != 1 || QueryPlan.GetProperty(selector.Body, selector.Parameters[0]) is null)
             return expression;
+        if (pageCount == 0) return removeProjection ? projection.Arguments[0] : expression;
+        InlineBuffer<MethodCallExpression> buffer = default;
+        Span<MethodCallExpression> pages = pageCount <= 8 ? buffer : new MethodCallExpression[pageCount];
+        source = expression;
+        for (int i = pageCount - 1; i >= 0; i--)
+        {
+            pages[i] = (MethodCallExpression)source;
+            source = pages[i].Arguments[0];
+        }
         source = projection.Arguments[0];
-        for (int i = (pages?.Count ?? 0) - 1; i >= 0; i--)
-            source = Call(pages![i].Method.Name, source, pages[i].Arguments[1]);
+        for (int i = 0; i < pageCount; i++)
+            source = Call(pages[i].Method.Name, source, pages[i].Arguments[1]);
         return removeProjection ? source : projection.Update(null, [source, projection.Arguments[1]]);
     }
 
-    private static MethodCallExpression Call(string name, params Expression[] arguments)
+    // Cache only the fixed operator templates. Every call binds its own source and arguments.
+    private static readonly ConcurrentDictionary<string, MethodCallExpression> Templates = new(StringComparer.Ordinal);
+
+    private static MethodCallExpression Call(string name, params Expression[] arguments) =>
+        Templates.GetOrAdd(name, static method => CreateTemplate(method)).Update(null, arguments);
+
+    private static MethodCallExpression CreateTemplate(string name)
     {
         Expression<Func<IQueryable<T>, object?>> template = name switch
         {
@@ -225,7 +247,7 @@ internal sealed class LibrarianQueryProvider<T>(LibrarianContainer container) : 
             _ => throw new NotSupportedException(name)
         };
         Expression body = template.Body is UnaryExpression conversion ? conversion.Operand : template.Body;
-        return ((MethodCallExpression)body).Update(null, arguments);
+        return (MethodCallExpression)body;
     }
 
     private static Expression NormalizeTerminal(Expression expression)
@@ -246,28 +268,42 @@ internal sealed class LibrarianQueryProvider<T>(LibrarianContainer container) : 
 
     private bool TryElement(Expression expression, out object? result)
     {
-        result = null;
+        if (ElementPlan(expression) is not { } plan)
+        {
+            result = null;
+            return false;
+        }
+        result = Element(container.QuerySnapshotSync<T>(plan), ((MethodCallExpression)expression).Method.Name);
+        return true;
+    }
+
+    private QueryPlan? ElementPlan(Expression expression)
+    {
         if (expression is not MethodCallExpression call || call.Method.DeclaringType != typeof(Queryable)
             || call.Method.Name is not (nameof(Queryable.First) or nameof(Queryable.FirstOrDefault) or nameof(Queryable.Single) or nameof(Queryable.SingleOrDefault))
-            || call.Method.GetGenericArguments()[0] != typeof(T) || call.Arguments.Count > 2) return false;
+            || call.Method.GetGenericArguments()[0] != typeof(T) || call.Arguments.Count > 2) return null;
         Expression source = call.Arguments[0];
         QueryPlan? plan;
         if (call.Arguments.Count == 2)
         {
-            if (call.Arguments[1] is not UnaryExpression { Operand: LambdaExpression predicate }) return false;
+            if (call.Arguments[1] is not UnaryExpression { Operand: LambdaExpression predicate }) return null;
             plan = QueryPlan.CreatePredicate(source, predicate, this);
         }
         else plan = QueryPlan.Create(source, this);
-        if (plan is null || plan.ResidualPredicate is not null || plan.Prefix != source) return false;
+        if (plan is null || plan.ResidualPredicate is not null || plan.Prefix != source) return null;
         bool single = call.Method.Name is nameof(Queryable.Single) or nameof(Queryable.SingleOrDefault);
         plan.Take = Math.Min(plan.Take, single ? 2 : 1);
-        IReadOnlyList<T> items = container.QuerySnapshotSync<T>(plan);
-        if (single && items.Count > 1) throw new InvalidOperationException("Sequence contains more than one element");
-        if (items.Count != 0) result = items[0];
-        else if (call.Method.Name is nameof(Queryable.First) or nameof(Queryable.Single))
+        return plan;
+    }
+
+    private static T? Element(IReadOnlyList<T> items, string method)
+    {
+        if (items.Count > 1 && method is nameof(Queryable.Single) or nameof(Queryable.SingleOrDefault))
+            throw new InvalidOperationException("Sequence contains more than one element");
+        if (items.Count != 0) return items[0];
+        if (method is nameof(Queryable.First) or nameof(Queryable.Single))
             throw new InvalidOperationException("Sequence contains no elements");
-        else result = default(T);
-        return true;
+        return default;
     }
 
     private QueryPlan? CountPlan(Expression expression)

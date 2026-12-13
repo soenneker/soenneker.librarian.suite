@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Text.Json;
 using System.Threading;
@@ -31,7 +32,8 @@ public sealed partial class LibrarianContainer
         return result;
     }
 
-    internal void PrepareBatchWrite(LibrarianWrite write, Dictionary<string, LibrarianPreparedWrite> state, CancellationToken token)
+    internal void PrepareBatchWrite(LibrarianWrite write, Dictionary<string, LibrarianPreparedWrite> state,
+        ArrayBufferWriter<IndexKey?> buffer, CancellationToken token)
     {
         ThrowIfDisposed();
         token.ThrowIfCancellationRequested();
@@ -40,35 +42,38 @@ public sealed partial class LibrarianContainer
         if (string.Equals(current, write.Value, StringComparison.Ordinal))
         {
             // Stage the version change until the batch commits, without rebuilding indexes.
-            state.Add(write.Id, new LibrarianPreparedWrite(write.Value, [], [], Unchanged: true));
+            state.Add(write.Id, new LibrarianPreparedWrite(write.Value, 0, Unchanged: true));
             return;
         }
-        IndexKey?[] keys = [];
-        IndexKey?[] automaticKeys = [];
-        if (write.Value is not null)
+        int offset = buffer.WrittenCount;
+        int count = _indexes.Count + _automaticIndexes.Count;
+        if (write.Value is not null && count != 0)
         {
-            if (_indexes.Count > 0)
+            Span<IndexKey?> keys = buffer.GetSpan(count);
+            var i = 0;
+            try
             {
-                keys = new IndexKey?[_indexes.Count];
-                using JsonDocument document = JsonDocument.Parse(write.Value);
-                var i = 0;
-                foreach (DocumentIndex index in _indexes.Values) keys[i++] = index.Extract(document.RootElement);
-            }
-            if (_automaticIndexes.Count > 0)
-            {
-                automaticKeys = new IndexKey?[_automaticIndexes.Count];
-                var i = 0;
+                if (_indexes.Count > 0)
+                {
+                    using JsonDocument document = JsonDocument.Parse(write.Value);
+                    foreach (DocumentIndex index in _indexes.Values) keys[i++] = index.Extract(document.RootElement);
+                }
                 foreach (AutomaticIndexGroup group in _automaticIndexGroups.Values)
                 {
                     object? value = group.Deserialize(write.Value);
-                    foreach (AutomaticIndex index in group.Indexes) automaticKeys[i++] = index.Extract(value);
+                    foreach (AutomaticIndex index in group.Indexes) keys[i++] = index.Extract(value);
                 }
             }
+            finally
+            {
+                // Include partially extracted keys in cleanup on validation failure.
+                buffer.Advance(i);
+            }
         }
-        state.Add(write.Id, new LibrarianPreparedWrite(write.Value, keys, automaticKeys));
+        state.Add(write.Id, new LibrarianPreparedWrite(write.Value, offset));
     }
 
-    internal void PublishBatch(Dictionary<string, LibrarianPreparedWrite> state)
+    internal void PublishBatch(Dictionary<string, LibrarianPreparedWrite> state, ReadOnlySpan<IndexKey?> keys)
     {
         bool changed = false;
         foreach ((string id, LibrarianPreparedWrite write) in state)
@@ -87,10 +92,10 @@ public sealed partial class LibrarianContainer
                 if (write.Unchanged) continue;
                 changed = true;
                 _items[id] = write.Value;
-                ApplyIndexKeys(id, write.Keys);
-                var i = 0;
+                ApplyIndexKeys(id, keys[write.KeyOffset..]);
+                int i = write.KeyOffset + _indexes.Count;
                 foreach (AutomaticIndexGroup group in _automaticIndexGroups.Values)
-                    foreach (AutomaticIndex index in group.Indexes) index.Index.Set(id, write.AutomaticKeys[i++]);
+                    foreach (AutomaticIndex index in group.Indexes) index.Index.Set(id, keys[i++]);
             }
         }
         if (changed) _queryScanSnapshot = null;

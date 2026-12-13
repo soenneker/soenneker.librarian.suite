@@ -66,6 +66,28 @@ public class IncrementalBatchTests
         Check(await rows.DeleteItemIfVersion("id", third.Version, ct));
     }
 
+    [Test]
+    public async Task Indexed_staging_survives_buffer_growth_and_partial_failure(CancellationToken ct)
+    {
+        await using var fixture = new BatchFixture("memory");
+        var rows = await fixture.Database.GetContainer("items", ct);
+        await rows.EnsureIndex("score", ct);
+        var query = rows.BuildQueryable<IncrementalBatchRow>();
+        Check(query.Count(row => row.Score == 1) == 0);
+        var writes = Enumerable.Range(0, 600)
+            .Select(i => new LibrarianWrite("items", i.ToString(), "{\"score\":" + i + "}")).ToArray();
+        Check(await fixture.Database.Execute(new(writes), ct));
+        Check(query.Count(row => row.Score >= 500) == 100 && await rows.CountByIndex("score", 599, ct) == 1);
+        try
+        {
+            await fixture.Database.Execute(new([new("items", "0", "{\"score\":5}"), new("items", "1", "{\"score\":{}}")]), ct);
+            throw new Exception("Invalid indexed data accepted.");
+        }
+        catch (ArgumentException) { }
+        Check(await fixture.Database.Execute(new([new("items", "599", "{\"score\":5}")]), ct));
+        Check(await rows.CountByIndex("score", 5, ct) == 2 && query.Count(row => row.Score == 0) == 1);
+    }
+
     private static void Check(bool condition)
     {
         if (!condition) throw new InvalidOperationException("Incremental batch indexes are incorrect or were rebuilt.");

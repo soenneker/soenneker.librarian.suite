@@ -39,6 +39,31 @@ public class QueryPerformanceRegressionTests
     }
 
     [Test]
+    public async Task Async_indexed_terminals_preserve_page_limits_and_live_values(CancellationToken ct)
+    {
+        await using var fixture = new BatchFixture("memory");
+        var container = await fixture.Database.GetContainer("rows", ct);
+        for (int i = 0; i < 12; i++) await container.AddItem(i.ToString(), "{\"score\":" + i + "}", ct);
+        int minimum = 3;
+        var query = container.BuildQueryable<ConformanceRow>().Where(row => row.Score >= minimum).OrderBy(row => row.Score);
+        if ((await query.Skip(2).First(ct)).Score != 5 || (await query.Take(1).Single(ct)).Score != 3)
+            throw new Exception("Indexed terminal ignored paging.");
+        try { await query.SingleOrDefault(ct); throw new Exception("Multiple matches accepted."); }
+        catch (InvalidOperationException) { }
+
+        var projected = query.Select(row => row.Score);
+        for (int i = 0; i < 9; i++) projected = projected.Skip(1);
+        minimum = 1;
+        if (await projected.Take(1).Count(ct) != 1 || await projected.Count(ct) != 2)
+            throw new Exception("Deep paging or a captured filter was lost.");
+        minimum = 20;
+        if (await query.FirstOrDefault(ct) is not null || await query.SingleOrDefault(ct) is not null)
+            throw new Exception("Expected an empty page.");
+        try { await query.First(ct); throw new Exception("Empty first accepted."); }
+        catch (InvalidOperationException) { }
+    }
+
+    [Test]
     public void Scalar_materializers_preserve_missing_defaults_and_nulls()
     {
         var redisProvider = new RedisQueryProvider<ConformanceRow>(null!);

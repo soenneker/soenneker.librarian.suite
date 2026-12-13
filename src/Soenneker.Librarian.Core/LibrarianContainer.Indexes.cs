@@ -149,7 +149,7 @@ public sealed partial class LibrarianContainer
         }
     }
 
-    private void ApplyIndexKeys(string id, IndexKey?[] keys)
+    private void ApplyIndexKeys(string id, ReadOnlySpan<IndexKey?> keys)
     {
         var i = 0;
         foreach (DocumentIndex index in _indexes.Values)

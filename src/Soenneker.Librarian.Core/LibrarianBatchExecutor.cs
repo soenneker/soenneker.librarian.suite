@@ -1,5 +1,7 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using Soenneker.Librarian.Core.Indexes;
 using System.Threading;
 using System.Threading.Tasks;
 using Soenneker.Asyncs.Locks;
@@ -17,6 +19,7 @@ public sealed class LibrarianBatchExecutor
 
     // Only the gate owner can stage changes. Never retain documents or oversized batches.
     private Dictionary<string, Dictionary<string, LibrarianPreparedWrite>> _prepared = new(StringComparer.Ordinal);
+    private ArrayBufferWriter<IndexKey?> _keys = new();
     private readonly Stack<Dictionary<string, LibrarianPreparedWrite>> _spares = new();
 
     /// <summary>Validates and stages all changes, optionally persists their snapshots, then publishes them together.</summary>
@@ -51,7 +54,7 @@ public sealed class LibrarianBatchExecutor
                         state = _spares.Count == 0 ? new(StringComparer.OrdinalIgnoreCase) : _spares.Pop();
                         _prepared.Add(write.Container, state);
                     }
-                    containers[write.Container].PrepareBatchWrite(write, state, cancellationToken);
+                    containers[write.Container].PrepareBatchWrite(write, state, _keys, cancellationToken);
                     changed |= state.Count != 0;
                 }
                 cancellationToken.ThrowIfCancellationRequested();
@@ -67,7 +70,7 @@ public sealed class LibrarianBatchExecutor
                     await persist(snapshots, cancellationToken).NoSync();
                     // Persistence is the commit point. Do not cancel publication after it succeeds.
                 }
-                foreach (var pair in _prepared) containers[pair.Key].PublishBatch(pair.Value);
+                foreach (var pair in _prepared) containers[pair.Key].PublishBatch(pair.Value, _keys.WrittenSpan);
                 return true;
             }
             finally
@@ -78,6 +81,8 @@ public sealed class LibrarianBatchExecutor
                     pair.Value.Clear();
                     _spares.Push(pair.Value);
                 }
+                if (_keys.Capacity > 1024) _keys = new();
+                else _keys.Clear();
                 if (_prepared.Capacity > 128) _prepared = new(StringComparer.Ordinal);
                 else _prepared.Clear();
             }

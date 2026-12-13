@@ -27,6 +27,8 @@ public static class LibrarianJson
         QueryTypes.Register<T>();
     }
 
+    internal static bool IsRegistered(Type type) => _contracts.ContainsKey(type);
+
     public static JsonTypeInfo Contract(Type type) => _contracts.TryGetValue(type, out JsonTypeInfo? contract)
         ? contract : LibrarianScalarJsonContext.Default.GetTypeInfo(type)
         ?? throw new InvalidOperationException($"Register a source-generated JSON contract with LibrarianJson.Register<T>() before using {type}.");
