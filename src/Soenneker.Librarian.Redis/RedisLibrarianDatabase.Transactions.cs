@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,6 +17,8 @@ public sealed partial class RedisLibrarianDatabase
     private readonly ConcurrentQueue<RedisBatchWorkspace> _workspaces = new();
     private static readonly Meter Meter = new("Soenneker.Librarian.Redis");
     private static readonly Counter<long> BatchConflicts = Meter.CreateCounter<long>("librarian.redis.batch.conflicts");
+
+    private static readonly Histogram<double> BatchWait = Meter.CreateHistogram<double>("librarian.redis.batch.wait", "ms");
 
     internal static void RecordConditionConflict(LibrarianCondition condition)
     {
@@ -72,7 +75,9 @@ public sealed partial class RedisLibrarianDatabase
     {
         ArgumentNullException.ThrowIfNull(batch);
         batch.ValidateConcurrency(supportsVersions: false);
+        long started = BatchWait.Enabled ? Stopwatch.GetTimestamp() : 0;
         using var slot = await _batchSlots.Acquire(cancellationToken).NoSync();
+        if (started != 0) BatchWait.Record(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         using RedisBatchWorkspace groups = _workspaces.TryDequeue(out var spare) ? spare : new(_workspaces, UseCompactStorage);
         groups.Collect(batch);
         using (await _gate.Lock(cancellationToken).NoSync())

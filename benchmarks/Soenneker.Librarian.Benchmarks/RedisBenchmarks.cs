@@ -1,4 +1,5 @@
 using Soenneker.Librarian.Abstractions.Queries;
+using Soenneker.Librarian.Abstractions.Transactions;
 using System.Diagnostics;
 using Soenneker.Librarian.Redis;
 using StackExchange.Redis;
@@ -72,6 +73,14 @@ internal static class RedisBenchmarks
                 throw new Exception("Redis benchmark indexes changed.");
             string[] changed = ["""{"score":101,"group":"same"}""", """{"score":102,"group":"same"}"""];
             await Measure("Redis-index-change", async i => (await container.UpdateItemStrict("0", changed[i % 2])).Length, connection);
+            await container.UpdateItemStrict("0", changed[1]);
+            LibrarianBatch[] batches =
+            [
+                new([new("rows", "0", changed[0])], [new("rows", "0", changed[1])]),
+                new([new("rows", "0", changed[1])], [new("rows", "0", changed[0])])
+            ];
+            await Measure("Redis-guarded-index-change", async i =>
+                await database.Execute(batches[i % 2]) ? 1 : throw new Exception("Guarded update rejected."), connection);
             const int writers = 16, iterations = 40;
             async Task Write(string id)
             {

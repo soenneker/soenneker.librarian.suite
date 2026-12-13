@@ -122,7 +122,8 @@ internal sealed class RedisBatchCommands(bool compactStorage)
                 redis.call(op == 'hash-set' and 'HSET' or 'HDEL', key, unpack(ARGV, p+2, p+1+n))
                 p = p + 2 + n
             elseif op == 'put' or op == 'insert' or op == 'update' then
-                local document, ids = KEYS[tonumber(ARGV[p])], KEYS[tonumber(ARGV[p + 1])]
+                local document = KEYS[tonumber(ARGV[p])]
+                local payload = op == 'update' and p+1 or p+4
                 if removed then redis.call('HDEL', document, unpack(removed)) end
                 if op == 'put' and absent and absent[document] then op = 'insert' end
                 if op == 'insert' then
@@ -133,20 +134,20 @@ internal sealed class RedisBatchCommands(bool compactStorage)
                 local added
                 if fields then
                     fields[#fields+1] = 'json'
-                    fields[#fields+1] = ARGV[p+4]
+                    fields[#fields+1] = ARGV[payload]
                     fields[#fields+1] = 'revision'
-                    fields[#fields+1] = ARGV[p+5]
+                    fields[#fields+1] = ARGV[payload+1]
                     added = redis.call('HSET', document, unpack(fields))
                 else
-                    added = redis.call('HSET', document, 'json', ARGV[p+4], 'revision', ARGV[p+5])
+                    added = redis.call('HSET', document, 'json', ARGV[payload], 'revision', ARGV[payload+1])
                 end
                 fields, removed = nil, nil
                 -- A new row always adds its json field. An overwrite which adds
                 -- no fields already has its original ID and container membership.
                 if op == 'insert' or (op == 'put' and added > 0 and redis.call('HSETNX', document, 'id', ARGV[p + 3]) == 1) then
-                    redis.call('SADD', ids, ARGV[p + 2])
+                    redis.call('SADD', KEYS[tonumber(ARGV[p+1])], ARGV[p+2])
                 end
-                p = p + 6
+                p = payload + 2
             elseif op == 'delete' then
                 fields, removed = nil, nil
                 redis.call('DEL', KEYS[tonumber(ARGV[p])])
@@ -344,9 +345,18 @@ internal sealed class RedisBatchCommands(bool compactStorage)
     {
         _commands.Add(value is null ? "delete" : hasId switch { true => "update", false => "insert", null => "put" });
         _commands.Add(Key(document));
-        _commands.Add(Key(ids));
-        _commands.Add(normalized);
-        if (value is not null) { _commands.Add(id); _commands.Add(value); _commands.Add(revision ?? Guid.NewGuid().ToString()); }
+        // A guarded update already proved that the original ID exists.
+        if (value is null || hasId != true)
+        {
+            _commands.Add(Key(ids));
+            _commands.Add(normalized);
+            if (value is not null) _commands.Add(id);
+        }
+        if (value is not null)
+        {
+            _commands.Add(value);
+            _commands.Add(revision ?? Guid.NewGuid().ToString());
+        }
     }
 
     internal void Index(RedisKey document, RedisKey index, RedisKey distinct, RedisKey present,

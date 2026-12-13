@@ -201,16 +201,16 @@ public sealed partial class RedisLibrarianContainer
         // Inserts and partial hashes still need the versioned snapshot for reconciliation.
         var observed = rows is null ? null : (RedisResult[])rows[0]!;
         if (observed is not null && (expected is null || (int)observed[paths.Length] == 0)) return false;
-        var previous = expected is null ? null : new string?[paths.Length];
-        var next = new string?[paths.Length];
+        RedisIndexBuffer previous = default;
+        RedisIndexBuffer next = default;
         try
         {
             using JsonDocument? old = expected is null || observed is not null ? null : JsonDocument.Parse(expected);
             using JsonDocument? updated = write.Value is null ? null : JsonDocument.Parse(write.Value);
             for (int i = 0; i < paths.Length; i++)
             {
-                if (observed is not null) previous![i] = (string?)observed[i];
-                else if (old is not null) previous![i] = RedisIndexValue.Read(old.RootElement, paths[i].Path);
+                if (observed is not null) previous[i] = (string?)observed[i];
+                else if (old is not null) previous[i] = RedisIndexValue.Read(old.RootElement, paths[i].Path);
                 next[i] = updated is null ? null : RedisIndexValue.Read(updated.RootElement, paths[i].Path);
             }
         }
@@ -229,8 +229,8 @@ public sealed partial class RedisLibrarianContainer
         for (int i = 0; i < paths.Length; i++)
         {
             RedisBatchIndex path = paths[i];
-            string? old = previous?[i];
-            if (previous is not null) commands.IndexedField(path, old);
+            string? old = previous[i];
+            if (expected is not null) commands.IndexedField(path, old);
             if (old == next[i]) continue;
             commands.Index(document, path.Index, path.Distinct, path.Present, path.Bucket(old), path.Bucket(next[i]),
                 path.Field, path.SortField, id, old, next[i], write.Value is null);
