@@ -13,6 +13,41 @@ namespace Soenneker.Librarian.Suite.Tests;
 public class RedisContentionTests
 {
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Competing_index_changes_keep_one_winner_and_remove_old_buckets(bool compact, CancellationToken ct)
+    {
+        await using var fixture = new RedisPersistenceFixture();
+        IDatabase store = await fixture.GetStore();
+        await using var database = new RedisLibrarianDatabase(fixture.Key, _ => ValueTask.FromResult(store), fixture.KeyPrefix)
+            { UseCompactStorage = compact };
+        var rows = await database.GetContainer("indexed", ct);
+        await rows.EnsureIndex("rank", ct);
+        await rows.EnsureIndex("na:me", ct);
+        await rows.AddItem("row", """{"rank":0,"na:me":0}""", ct);
+        var original = (await rows.GetItemWithVersion("row", ct))!;
+        const int count = 16;
+        async Task<bool> Attempt(int rank)
+        {
+            string json = $$"""{"rank":{{rank}},"na:me":{{rank}}}""";
+            return await rows.UpdateItemIfVersion("row", json, original.Version, ct) is not null;
+        }
+        var attempts = new Task<bool>[count];
+        for (int i = 0; i < count; i++) attempts[i] = Attempt(i + 1);
+        if (Array.FindAll(await Task.WhenAll(attempts), won => won).Length != 1)
+            throw new Exception("Competing revisions did not produce exactly one winner.");
+
+        var writes = new Task<string>[count];
+        for (int i = 0; i < count; i++)
+            writes[i] = rows.UpdateItemStrict("row", $$"""{"rank":{{i}}}""", ct).AsTask();
+        await Task.WhenAll(writes);
+        await rows.DeleteItem("row", ct);
+        for (int i = 0; i <= count; i++)
+            if (await rows.CountByIndex("rank", i, ct) != 0 || await rows.CountByIndex("na:me", i, ct) != 0)
+                throw new Exception("An obsolete bucket survived competing index changes.");
+    }
+
+    [Test]
     public async Task Compact_indexes_clear_repeated_and_distinct_buckets_across_pages(CancellationToken ct)
     {
         await using var fixture = new RedisPersistenceFixture();

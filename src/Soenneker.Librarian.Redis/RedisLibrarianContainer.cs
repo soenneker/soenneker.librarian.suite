@@ -105,13 +105,25 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
         if mode == 'delete' and not exists then return 1 end
         local paths = redis.call('SMEMBERS', KEYS[2])
         local direct = #paths == 0 and #ARGV >= 7
-        if not direct and mode == 'update' and #ARGV == 7 + 3 * #paths then
-            direct = true
+        if #paths > 0 and #ARGV == 7 + 3 * #paths then
+            local fields = {}
             for i, path in ipairs(paths) do
                 local p = 8 + 3 * (i-1)
-                if path ~= ARGV[p] or (redis.call('HGET', doc, ARGV[p+1]) or '') ~= ARGV[p+2] then
-                    direct = false
-                    break
+                if path ~= ARGV[p] then break end
+                fields[i] = ARGV[p+1]
+            end
+            if #fields == #paths then
+                fields[#paths+1] = 'id'
+                local row = redis.call('HMGET', doc, unpack(fields))
+                direct = mode == 'update'
+                for i = 1, #paths do
+                    if (row[i] or '') ~= ARGV[10 + 3 * (i-1)] then direct = false; break end
+                end
+                -- The commit rechecks the row and these exact paths. No container
+                -- version or schema needs to travel back for a complete row.
+                if not direct and row[#paths+1] then
+                    row[#paths+1] = 1
+                    return {false, false, {row}}
                 end
             end
         end
@@ -142,29 +154,30 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
         return {version, paths, {row}}
         """;
 
-    private RedisValue[] MutationArguments(string mode, string normalized, string id, string? document, string? expected, string? next)
+    private RedisValue[] MutationArguments(string mode, string normalized, string id, string? document, string? expected, string? next,
+        RedisBatchIndex[]? schema)
     {
         // Indexed inserts need a delta commit. Avoid uploading the document twice.
-        if (mode == "add" && _lastBatchSchema is { Length: > 0 }) return [mode];
-        RedisBatchIndex[]? schema = mode == "update" ? _lastBatchSchema : null;
+        if (mode == "add" && schema is { Length: > 0 }) return [mode];
         var args = new RedisValue[7 + 3 * (schema?.Length ?? 0)];
         args[0] = mode;
         args[1] = normalized;
         args[2] = id;
         args[3] = document ?? "";
         args[4] = document is null ? "" : next ?? Guid.NewGuid().ToString();
-        args[6] = expected ?? "";
         args[5] = _database.UseCompactStorage ? Guid.NewGuid().ToString("N") : "";
+        args[6] = expected ?? "";
+        // Each proposed index adds its path, escaped hash field and encoded value.
         if (schema is not { Length: > 0 }) return args;
         try
         {
-            using JsonDocument json = JsonDocument.Parse(document!);
+            using JsonDocument? json = document is null ? null : JsonDocument.Parse(document);
             int i = 7;
             foreach (RedisBatchIndex index in schema)
             {
                 args[i++] = index.Path;
                 args[i++] = index.Field;
-                args[i++] = RedisIndexValue.Read(json.RootElement, index.Path) ?? "";
+                args[i++] = json is null ? "" : RedisIndexValue.Read(json.RootElement, index.Path) ?? "";
             }
         }
         catch (Exception ex) when (ex is JsonException or ArgumentException)
@@ -185,13 +198,14 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
             PrepareIndexedInsert(schema, id, normalized, document!) is { } insert)
         {
             token.ThrowIfCancellationRequested();
-            long result = (long)await insert.Execute(store).NoSync();
+            long result = (long)await ExecuteMutation(store, insert).NoSync();
             if (result == 1) return true;
             if (result == -1) return false;
             // Changed schema or partial hash. Reconcile against a fresh snapshot.
         }
         RedisKey[] keys = [Version, Schema, Document(normalized), Ids];
-        RedisValue[] args = MutationArguments(mode, normalized, id, document, expected, next);
+        RedisBatchIndex[]? proposed = _lastBatchSchema;
+        RedisValue[] args = MutationArguments(mode, normalized, id, document, expected, next, proposed);
         while (true)
         {
             token.ThrowIfCancellationRequested();
@@ -199,14 +213,22 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
             RedisResult result = await store.ScriptEvaluateAsync(MutationSnapshotScript, keys, args).NoSync();
             if (result.Resp2Type == ResultType.Integer) return (int)result == 1;
             var snapshot = (RedisResult[])result!;
-            var paths = (string[])snapshot[1]!;
-            RememberSchema(paths);
-            var commands = new RedisBatchCommands(_database.UseCompactStorage);
-            commands.Version(Version, (RedisValue)snapshot[0], changed: true);
-            await PrepareWrites(store, [new Abstractions.Transactions.LibrarianWrite("unused", id, document)], paths,
-                commands, token, args.Length == 1 ? null : (string?)args[4], snapshot.Length == 3 ? (RedisResult[])snapshot[2]! : null).NoSync();
+            bool matched = snapshot[1].IsNull;
+            string[] paths = matched ? [] : (string[])snapshot[1]!;
+            RedisBatchIndex[]? indexes = matched ? proposed : RememberSchema(paths);
+            var rows = snapshot.Length == 3 ? (RedisResult[])snapshot[2]! : null;
+            RedisBatchCommands commands = TakeMutationCommands();
+            if (mode == "add" || indexes is null || rows is null ||
+                !TryPrepareMutation(commands, keys[2], normalized, id, document, expected, indexes, (RedisResult[])rows[0]!, args, matched))
+            {
+                commands.Version(Version, (RedisValue)snapshot[0], changed: true);
+                await PrepareWrites(store, [new Abstractions.Transactions.LibrarianWrite("unused", id, document)], paths,
+                    commands, token, args.Length == 1 ? null : (string?)args[4], rows).NoSync();
+            }
             token.ThrowIfCancellationRequested();
-            if ((long)await commands.Execute(store).NoSync() == 1) return true;
+            long outcome = (long)await ExecuteMutation(store, commands).NoSync();
+            if (outcome == 1) return true;
+            if (outcome == -1) return false;
         }
     }
 

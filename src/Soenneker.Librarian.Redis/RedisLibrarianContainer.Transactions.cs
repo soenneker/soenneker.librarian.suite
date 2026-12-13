@@ -113,11 +113,28 @@ public sealed partial class RedisLibrarianContainer
 
     internal bool NeedsBatchSnapshot(int writes, bool firstAttempt) => writes != 0 && !(firstAttempt && _lastBatchSchema is { Length: 0 });
 
-    // For a guarded update the caller already supplied the old JSON. Propose its index
-    // deltas locally, then verify the schema, old fields and exact JSON inside the commit.
+    // Execute copies the key and argument arrays before returning its task. Release
+    // the builder immediately so pipelined writes can reuse the same bounded slot.
+    [ThreadStatic] private static RedisBatchCommands? _mutationCommands;
+
+    private RedisBatchCommands TakeMutationCommands()
+    {
+        RedisBatchCommands? commands = _mutationCommands;
+        _mutationCommands = null;
+        return commands is not null && commands.CompactStorage == _database.UseCompactStorage
+            ? commands : new RedisBatchCommands(_database.UseCompactStorage);
+    }
+
+    private static Task<RedisResult> ExecuteMutation(IDatabase store, RedisBatchCommands commands)
+    {
+        Task<RedisResult> task = commands.Execute(store);
+        if (commands.Reset()) _mutationCommands = commands;
+        return task;
+    }
+
     private RedisBatchCommands? PrepareIndexedInsert(RedisBatchIndex[] paths, string id, string normalized, string value)
     {
-        var commands = new RedisBatchCommands(_database.UseCompactStorage);
+        RedisBatchCommands commands = TakeMutationCommands();
         RedisKey document = Document(normalized);
         commands.IndexedInsert(Schema, Version, document, paths);
         try
@@ -140,6 +157,30 @@ public sealed partial class RedisLibrarianContainer
         return commands;
     }
 
+    private bool TryPrepareMutation(RedisBatchCommands commands, RedisKey document, string normalized, string id,
+        string? value, string? expected, RedisBatchIndex[] paths, RedisResult[] row, RedisValue[] args, bool reuse)
+    {
+        if ((int)row[paths.Length] == 0) return false;
+
+        using JsonDocument? json = reuse || value is null ? null : JsonDocument.Parse(value);
+        commands.BeginIndexedRow(Schema, Version, document, expected ?? "", paths.Length, mutation: true);
+        for (int i = 0; i < paths.Length; i++)
+        {
+            RedisBatchIndex path = paths[i];
+            string? old = (string?)row[i];
+            commands.IndexedField(path, old);
+            string? next = reuse ? (string?)args[9 + 3 * i] : json is null ? null : RedisIndexValue.Read(json.RootElement, path.Path);
+            if (next == "") next = null;
+            if (old == next) continue;
+            commands.Index(document, path.Index, path.Distinct, path.Present, path.Bucket(old), path.Bucket(next),
+                path.Field, path.SortField, normalized, old, next, value is null);
+        }
+        commands.Write(document, Ids, normalized, id, value, (string?)args[4], hasId: true);
+        return true;
+    }
+
+    // For a guarded update the caller already supplied the old JSON. Propose its index
+    // deltas locally, then verify the schema, old fields and exact JSON inside the commit.
     internal bool TryPrepareIndexedRow(List<LibrarianCondition> conditions, List<LibrarianWrite> writes, RedisBatchCommands commands)
     {
         return _lastBatchSchema is { Length: > 0 } paths && TryPrepareIndexedRow(conditions, writes, commands, paths, null);
@@ -182,12 +223,13 @@ public sealed partial class RedisLibrarianContainer
         if (expected is null)
             commands.IndexedInsert(Schema, Version, document, paths);
         else
-            commands.IndexedRow(Schema, Version, document, expected, paths, previous!);
+            commands.BeginIndexedRow(Schema, Version, document, expected, paths.Length);
         for (int i = 0; i < paths.Length; i++)
         {
-            string? old = previous?[i];
-            if (old == next[i]) continue;
             RedisBatchIndex path = paths[i];
+            string? old = previous?[i];
+            if (previous is not null) commands.IndexedField(path, old);
+            if (old == next[i]) continue;
             commands.Index(document, path.Index, path.Distinct, path.Present, path.Bucket(old), path.Bucket(next[i]),
                 path.Field, path.SortField, id, old, next[i], write.Value is null);
         }

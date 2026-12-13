@@ -49,6 +49,22 @@ internal static class RedisBenchmarks
             }, connection);
             if (await root.Count(row => row.Score == 50, CancellationToken.None) != 1 || await root.Count(row => row.Group == "same", CancellationToken.None) != 100)
                 throw new Exception("Redis benchmark indexes changed.");
+            string[] changed = ["""{"score":101,"group":"same"}""", """{"score":102,"group":"same"}"""];
+            await Measure("Redis-index-change", async i => (await container.UpdateItemStrict("0", changed[i % 2])).Length, connection);
+            const int writers = 16, iterations = 40;
+            async Task Write(string id)
+            {
+                for (int i = 0; i < iterations; i++)
+                    await container.UpdateItemStrict(id, changed[i % 2]);
+            }
+            await Measure("Redis-index-change-16-writers", async _ =>
+            {
+                await Task.WhenAll(Enumerable.Range(0, writers).Select(i => Write(i.ToString())));
+                return writers * iterations;
+            }, connection, 1, writers * iterations);
+            if (await root.Count(row => row.Score == 102, CancellationToken.None) != writers ||
+                await root.Count(row => row.Score == 101, CancellationToken.None) != 0)
+                throw new Exception("Redis contended updates left inconsistent indexes.");
             int inserted = 0;
             await Measure("Redis-indexed-insert", async i =>
                 (await container.AddItem("insert-" + inserted++, json[i % 2])).Length, connection);
@@ -64,10 +80,11 @@ internal static class RedisBenchmarks
         }
     }
 
-    private static async Task Measure(string name, Func<int, ValueTask<int>> action, ConnectionMultiplexer connection)
+    private static async Task Measure(string name, Func<int, ValueTask<int>> action, ConnectionMultiplexer connection,
+        int iterations = 200, int operationsPerIteration = 1)
     {
-        const int iterations = 200;
-        for (var i = 0; i < 30; i++) await action(i);
+        int count = iterations * operationsPerIteration;
+        for (var i = 0; i < Math.Min(30, iterations); i++) await action(i);
         double[] times = new double[5], bytes = new double[5], commands = new double[5];
         long checksum = 0;
         for (var round = 0; round < 5; round++)
@@ -77,9 +94,9 @@ internal static class RedisBenchmarks
             long operations = connection.OperationCount;
             long start = Stopwatch.GetTimestamp();
             for (var i = 0; i < iterations; i++) checksum += await action(i);
-            times[round] = Stopwatch.GetElapsedTime(start).TotalMicroseconds / iterations;
-            commands[round] = (connection.OperationCount - operations) / (double)iterations;
-            bytes[round] = (GC.GetTotalAllocatedBytes(true) - allocated) / (double)iterations;
+            times[round] = Stopwatch.GetElapsedTime(start).TotalMicroseconds / count;
+            commands[round] = (connection.OperationCount - operations) / (double)count;
+            bytes[round] = (GC.GetTotalAllocatedBytes(true) - allocated) / (double)count;
         }
         Array.Sort(times); Array.Sort(bytes); Array.Sort(commands);
         Console.WriteLine($"{name},{times[2]:F3},{bytes[2]:F0},{commands[2]:F2}");

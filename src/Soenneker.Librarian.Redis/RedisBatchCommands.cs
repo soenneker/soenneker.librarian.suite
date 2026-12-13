@@ -9,6 +9,8 @@ namespace Soenneker.Librarian.Redis;
 // All keys are explicit KEYS arguments and share the database's Redis Cluster hash tag.
 internal sealed class RedisBatchCommands(bool compactStorage)
 {
+    internal bool CompactStorage => compactStorage;
+
     private const string Script = """
         local p = 1
         local guards = tonumber(ARGV[p])
@@ -31,19 +33,23 @@ internal sealed class RedisBatchCommands(bool compactStorage)
                     return 0
                 end
                 p = p + 1 + n
-            elseif kind == 'indexed-row' then
+            elseif kind == 'indexed-row' or kind == 'indexed-mutation' then
                 local n = tonumber(expected)
                 local paths = redis.call('SMEMBERS', key)
                 if #paths ~= n then return -2 end
                 local doc = KEYS[tonumber(ARGV[p+3])]
-                local fields = {'json', 'id'}
+                local mutation = kind == 'indexed-mutation'
+                local fields = {mutation and 'revision' or 'json', 'id'}
                 for j = 1, n do
                     local i = p+5+(j-1)*3
                     if paths[j] ~= ARGV[i] then return -2 end
                     fields[j+2] = ARGV[i+1]
                 end
                 local row = redis.call('HMGET', doc, unpack(fields))
-                if row[1] ~= ARGV[p+4] then return -1 end
+                if mutation then
+                    if redis.call('HEXISTS', doc, 'json') == 0 then return 0 end
+                    if ARGV[p+4] ~= '' and row[1] ~= ARGV[p+4] then return -1 end
+                elseif row[1] ~= ARGV[p+4] then return -1 end
                 if not row[2] then return 0 end
                 for j = 1, n do
                     if (row[j+2] or '') ~= ARGV[p+7+(j-1)*3] then return 0 end
@@ -287,22 +293,24 @@ internal sealed class RedisBatchCommands(bool compactStorage)
         ChangeVersion(Key(version));
     }
 
-    internal void IndexedRow(RedisKey schema, RedisKey version, RedisKey document, string expected,
-        RedisBatchIndex[] paths, string?[] previous)
+    // Follow with one IndexedField per path. Guards are serialized separately from writes.
+    internal void BeginIndexedRow(RedisKey schema, RedisKey version, RedisKey document, string expected,
+        int pathCount, bool mutation = false)
     {
         _guardCount++;
         _guards.Add(Key(schema));
-        _guards.Add("indexed-row");
-        _guards.Add(paths.Length);
+        _guards.Add(mutation ? "indexed-mutation" : "indexed-row");
+        _guards.Add(pathCount);
         _guards.Add(Key(document));
         _guards.Add(expected);
-        for (int i = 0; i < paths.Length; i++)
-        {
-            _guards.Add(paths[i].Path);
-            _guards.Add(paths[i].Field);
-            _guards.Add(previous[i] ?? "");
-        }
         ChangeVersion(Key(version));
+    }
+
+    internal void IndexedField(RedisBatchIndex path, string? previous)
+    {
+        _guards.Add(path.Path);
+        _guards.Add(path.Field);
+        _guards.Add(previous ?? "");
     }
 
     internal void Version(RedisKey key, RedisValue expected, bool changed)
