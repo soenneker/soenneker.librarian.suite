@@ -16,14 +16,14 @@ public sealed partial class RedisLibrarianContainer
         {
             token.ThrowIfCancellationRequested();
             if (await store.SetContainsAsync(SortSchema, path).NoSync()) return;
-            RedisValue version = await store.StringGetAsync(Version).NoSync();
-            RedisValue[] entries = await ReadSetFields(store, Present(path), ["#", Field(path)], token).NoSync();
+            var (version, ids, entries) = await ReadSetFields(store, Present(path), [Field(path)], token).NoSync();
             token.ThrowIfCancellationRequested();
             ITransaction transaction = Transaction(store, version);
             var commands = new List<Task>();
-            for (var i = 0; i < entries.Length; i += 2)
-                if (!entries[i + 1].IsNull)
-                    commands.Add(transaction.HashSetAsync(Document(entries[i].ToString()), SortField(path), entries[i + 1] + "!" + entries[i]));
+            string field = SortField(path);
+            for (var i = 0; i < entries.Length; i++)
+                if (!entries[i].IsNull)
+                    commands.Add(transaction.HashSetAsync(Document(ids[i]), field, (string?)entries[i] + "!" + ids[i]));
             commands.Add(transaction.SetAddAsync(SortSchema, path));
             commands.Add(ChangeVersion(transaction));
             if (await Commit(transaction, commands).NoSync()) return;

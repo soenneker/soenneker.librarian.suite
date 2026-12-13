@@ -32,48 +32,43 @@ public sealed partial class RedisLibrarianContainer
 
     // Every document key is declared before execution; the version guard joins bounded reads
     // into one snapshot without depending on a server-wide Lua lock or SORT GET patterns.
-    private async ValueTask<RedisValue[]?> ReadFields(IDatabase store, RedisValue version, IReadOnlyList<string> ids,
-        string[] fields, CancellationToken token)
+    private async ValueTask<RedisResult?> ReadFields(IDatabase store, RedisValue version, IReadOnlyList<string> ids,
+        string[] fields, CancellationToken token, int window = 128)
     {
-        var values = new RedisValue[checked(ids.Count * fields.Length)];
+        if (ids.Count == 0) return RedisResult.Create(Array.Empty<RedisResult>());
+        var values = ids.Count > window ? new RedisResult[checked(ids.Count * fields.Length)] : null;
         var arguments = new RedisValue[fields.Length + 2];
         arguments[0] = version.IsNull ? "0" : "1";
         arguments[1] = version.IsNull ? "" : version;
         for (var i = 0; i < fields.Length; i++) arguments[i + 2] = fields[i];
-        for (var start = 0; start < ids.Count; start += 128)
+        for (var start = 0; start < ids.Count; start += window)
         {
             token.ThrowIfCancellationRequested();
-            int length = Math.Min(128, ids.Count - start);
+            int length = Math.Min(window, ids.Count - start);
             var keys = new RedisKey[length + 1];
             keys[0] = Version;
             for (var i = 0; i < length; i++) keys[i + 1] = Document(ids[start + i]);
             RedisResult result = await store.ScriptEvaluateAsync(FieldsSnapshotScript, keys, arguments).WaitAsync(token).NoSync();
             if (result.IsNull) return null;
-            var batch = (RedisResult[])result!;
-            for (var i = 0; i < batch.Length; i++) values[start * fields.Length + i] = (RedisValue)batch[i];
+            if (values is null) return result;
+            ((RedisResult[])result!).CopyTo(values, start * fields.Length);
         }
-        return values;
+        return RedisResult.Create(values!);
     }
 
-    private async ValueTask<RedisValue[]> ReadSetFields(IDatabase store, RedisKey set, string[] fields, CancellationToken token)
+    private async ValueTask<(RedisValue Version, string[] Ids, RedisResult[] Values)> ReadSetFields(
+        IDatabase store, RedisKey set, string[] fields, CancellationToken token, int window = 128)
     {
-        bool includeIds = Array.IndexOf(fields, "#") >= 0;
-        string[] storedFields = includeIds ? Array.FindAll(fields, static field => field != "#") : fields;
         for (var attempt = 0; ; attempt++)
         {
             var snapshot = (RedisResult[])(await store.ScriptEvaluateAsync(MembersSnapshotScript, [Version, set])
                 .WaitAsync(token).NoSync())!;
             var ids = (string[])snapshot[1]!;
             Array.Sort(ids, StringComparer.Ordinal);
-            RedisValue[]? values = await ReadFields(store, (RedisValue)snapshot[0], ids, storedFields, token).NoSync();
-            if (values is null) { await RetryIndexConflict(attempt, token).NoSync(); continue; }
-            if (!includeIds) return values;
-            var result = new RedisValue[checked(ids.Length * fields.Length)];
-            var source = 0;
-            for (var i = 0; i < ids.Length; i++)
-                for (var j = 0; j < fields.Length; j++)
-                    result[i * fields.Length + j] = fields[j] == "#" ? ids[i] : values[source++];
-            return result;
+            var version = (RedisValue)snapshot[0];
+            RedisResult? values = await ReadFields(store, version, ids, fields, token, window).NoSync();
+            if (values is not null) return (version, ids, (RedisResult[])values!);
+            await RetryIndexConflict(attempt, token).NoSync();
         }
     }
 }

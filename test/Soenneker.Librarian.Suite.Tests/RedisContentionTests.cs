@@ -48,6 +48,70 @@ public class RedisContentionTests
     }
 
     [Test]
+    public async Task Shared_row_writers_reconcile_remote_changes_and_cancellation(CancellationToken ct)
+    {
+        await using var fixture = new RedisPersistenceFixture();
+        await using var peer = fixture.CreateDatabase();
+        var local = await fixture.Database.GetContainer("shared", ct);
+        var remote = await peer.GetContainer("shared", ct);
+        await local.EnsureIndex("rank", ct);
+        await local.AddItem("row", """{"rank":0}""", ct);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        async Task Write(int writer)
+        {
+            var rows = writer % 2 == 0 ? local : remote;
+            var token = writer % 3 == 0 ? stop.Token : ct;
+            try
+            {
+                for (int i = 0; i < 12; i++)
+                    await rows.UpdateItemStrict("ROW", $$"""{"rank":{{writer}},"other":{{writer}}}""", token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested && !ct.IsCancellationRequested) { }
+        }
+        await remote.EnsureIndex("other", ct);
+        var writers = new Task[16];
+        for (int i = 0; i < writers.Length; i++) writers[i] = Write(i);
+        await Task.WhenAny(writers);
+        stop.Cancel();
+        await Task.WhenAll(writers).WaitAsync(TimeSpan.FromSeconds(20), ct);
+        await local.UpdateItemStrict("row", """{"rank":42,"other":42}""", ct);
+        foreach (string path in new[] { "rank", "other" })
+        {
+            if (await remote.CountByIndex(path, 42, ct) != 1) throw new Exception("Final update was lost.");
+            for (int i = 0; i < writers.Length; i++)
+                if (await remote.CountByIndex(path, i, ct) != 0) throw new Exception("A stale bucket survived.");
+        }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Backfill_spans_chunks_and_preserves_sparse_rows_and_escaped_ids(bool compact, CancellationToken ct)
+    {
+        await using var fixture = new RedisPersistenceFixture();
+        IDatabase store = await fixture.GetStore();
+        await using var database = new RedisLibrarianDatabase(fixture.Key, _ => ValueTask.FromResult(store), fixture.KeyPrefix)
+            { UseCompactStorage = compact };
+        var rows = await database.GetContainer("bulk", ct);
+        var writes = new LibrarianWrite[259];
+        for (int i = 0; i < writes.Length; i++)
+            writes[i] = new("bulk", $"Row:{i:D3}", i % 2 == 0 ? $$"""{"ra:nk":{{i}},"name":"é"}""" : "{}");
+        if (!await database.Execute(new(writes), ct)) throw new Exception("Batch failed.");
+        await rows.EnsureIndex("ra:nk", ct);
+        await rows.EnsureIndex("name", ct);
+        if (await rows.CountByIndex("name", "é", ct) != 130 || await rows.CountByIndex("ra:nk", 258, ct) != 1)
+            throw new Exception("Index chunk boundary lost a document.");
+        var pairs = await rows.GetLibrarianItems(ct);
+        if (pairs.Count != writes.Length) throw new Exception("Incomplete snapshot.");
+        for (int i = 0; i < writes.Length; i++)
+            if (pairs[i].Id != writes[i].Id || pairs[i].Value != writes[i].Value)
+                throw new Exception("Snapshot fields were misaligned.");
+        await rows.DeleteItem("ROW:258", ct);
+        if (await rows.CountByIndex("name", "é", ct) != 129 || await rows.CountByIndex("ra:nk", 258, ct) != 0)
+            throw new Exception("Backfilled fields could not be removed.");
+    }
+
+    [Test]
     public async Task Compact_indexes_clear_repeated_and_distinct_buckets_across_pages(CancellationToken ct)
     {
         await using var fixture = new RedisPersistenceFixture();

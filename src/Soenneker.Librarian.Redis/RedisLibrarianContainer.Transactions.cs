@@ -158,16 +158,18 @@ public sealed partial class RedisLibrarianContainer
     }
 
     private bool TryPrepareMutation(RedisBatchCommands commands, RedisKey document, string normalized, string id,
-        string? value, string? expected, RedisBatchIndex[] paths, RedisResult[] row, RedisValue[] args, bool reuse)
+        string? value, string? expected, RedisBatchIndex[] paths, RedisResult[]? row, RedisValue[] args, bool reuse,
+        RedisValue[]? prior = null)
     {
-        if ((int)row[paths.Length] == 0) return false;
+        if (row is not null && (int)row[paths.Length] == 0) return false;
 
         using JsonDocument? json = reuse || value is null ? null : JsonDocument.Parse(value);
         commands.BeginIndexedRow(Schema, Version, document, expected ?? "", paths.Length, mutation: true);
         for (int i = 0; i < paths.Length; i++)
         {
             RedisBatchIndex path = paths[i];
-            string? old = (string?)row[i];
+            string? old = prior is null ? (string?)row![i] : (string?)prior[9 + 3 * i];
+            if (old == "") old = null;
             commands.IndexedField(path, old);
             string? next = reuse ? (string?)args[9 + 3 * i] : json is null ? null : RedisIndexValue.Read(json.RootElement, path.Path);
             if (next == "") next = null;

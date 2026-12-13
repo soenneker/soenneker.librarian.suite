@@ -62,23 +62,10 @@ public sealed partial class RedisLibrarianContainer
         }
     }
 
-    private async ValueTask<RedisResult?> ReadQueryDocuments(IDatabase store, RedisValue version, string[] ids, CancellationToken token)
-    {
-        if (ids.Length == 0) return RedisResult.Create(Array.Empty<RedisValue>());
-        if (ids.Length > 128)
-        {
-            RedisValue[]? rows = await ReadFields(store, version, ids, ["json"], token).NoSync();
-            return rows is null ? null : RedisResult.Create(rows);
-        }
-        // Keep the original Redis result for single-window pages, avoiding a second set of row wrappers.
-        token.ThrowIfCancellationRequested();
-        var keys = new RedisKey[ids.Length + 1];
-        keys[0] = Version;
-        for (int i = 0; i < ids.Length; i++) keys[i + 1] = Document(ids[i]);
-        RedisResult result = await store.ScriptEvaluateAsync(FieldsSnapshotScript, keys,
-            [version.IsNull ? "0" : "1", version.IsNull ? "" : version, "json"]).WaitAsync(token).NoSync();
-        return result.IsNull ? null : result;
-    }
+    private static readonly string[] JsonFields = ["json"];
+
+    private ValueTask<RedisResult?> ReadQueryDocuments(IDatabase store, RedisValue version, string[] ids, CancellationToken token) =>
+        ReadFields(store, version, ids, JsonFields, token);
 
     private const string QueryIndexesScript = """
         local missing = {}

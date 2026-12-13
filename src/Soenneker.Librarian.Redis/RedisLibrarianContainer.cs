@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Soenneker.Atomics.ValueBools;
+using Soenneker.Asyncs.Semaphores;
 using Soenneker.Dtos.IdValuePair;
 using Soenneker.Extensions.Task;
 using Soenneker.Extensions.ValueTask;
@@ -188,6 +189,46 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
         return args;
     }
 
+    // A local queue exists only while writers contend for this ID. Redis still
+    // validates the previous fields and schema in case a remote writer intervenes.
+    private Dictionary<string, RedisMutationQueue>? _queues;
+    private volatile bool _hasQueuedWriters;
+
+    private RedisMutationQueue? JoinQueue(string id, bool create)
+    {
+        if (!create && !_hasQueuedWriters) return null;
+        var queues = LazyInitializer.EnsureInitialized(ref _queues);
+        lock (queues)
+        {
+            if (!queues.TryGetValue(id, out var queue))
+            {
+                if (!create) return null;
+                queues.Add(id, queue = new RedisMutationQueue());
+                _hasQueuedWriters = true;
+            }
+            queue.Users++;
+            return queue;
+        }
+    }
+
+    private void LeaveQueue(string id, RedisMutationQueue queue)
+    {
+        var queues = _queues!;
+        lock (queues)
+        {
+            if (--queue.Users == 0) queues.Remove(id);
+            _hasQueuedWriters = queues.Count != 0;
+        }
+    }
+
+    private static bool MatchesUpdate(RedisValue[] prior, RedisValue[] args)
+    {
+        if (prior.Length != args.Length || prior[1] != args[1]) return false;
+        for (int i = 7; i < args.Length; i += 3)
+            if (prior[i] != args[i]) return false;
+        return true;
+    }
+
     private async ValueTask<bool> Mutate(string mode, string id, string? document, CancellationToken token,
         string? expected = null, string? next = null)
     {
@@ -206,29 +247,72 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
         RedisKey[] keys = [Version, Schema, Document(normalized), Ids];
         RedisBatchIndex[]? proposed = _lastBatchSchema;
         RedisValue[] args = MutationArguments(mode, normalized, id, document, expected, next, proposed);
-        while (true)
+        bool eligible = mode == "update" && args.Length > 7 && expected is null;
+        RedisMutationQueue? queue = null;
+        SemaphoreLease lease = default;
+        try
         {
-            token.ThrowIfCancellationRequested();
-            // The script may commit. Always observe its outcome after submission.
-            RedisResult result = await store.ScriptEvaluateAsync(MutationSnapshotScript, keys, args).NoSync();
-            if (result.Resp2Type == ResultType.Integer) return (int)result == 1;
-            var snapshot = (RedisResult[])result!;
-            bool matched = snapshot[1].IsNull;
-            string[] paths = matched ? [] : (string[])snapshot[1]!;
-            RedisBatchIndex[]? indexes = matched ? proposed : RememberSchema(paths);
-            var rows = snapshot.Length == 3 ? (RedisResult[])snapshot[2]! : null;
-            RedisBatchCommands commands = TakeMutationCommands();
-            if (mode == "add" || indexes is null || rows is null ||
-                !TryPrepareMutation(commands, keys[2], normalized, id, document, expected, indexes, (RedisResult[])rows[0]!, args, matched))
+            for (int attempt = 0; ; attempt++)
             {
-                commands.Version(Version, (RedisValue)snapshot[0], changed: true);
-                await PrepareWrites(store, [new Abstractions.Transactions.LibrarianWrite("unused", id, document)], paths,
-                    commands, token, args.Length == 1 ? null : (string?)args[4], rows).NoSync();
+                token.ThrowIfCancellationRequested();
+                if (eligible && queue is null && (queue = JoinQueue(normalized, create: attempt != 0)) is not null)
+                {
+                    lease = await queue.Gate.Acquire(token).NoSync();
+                    // A confirmed predecessor can replace the snapshot read. On any mismatch
+                    // take a fresh snapshot while holding the local permit.
+                    RedisValue[]? prior = queue.Previous;
+                    queue.Previous = null;
+                    if (prior is not null && MatchesUpdate(prior, args))
+                    {
+                        RedisBatchCommands guarded = TakeMutationCommands();
+                        TryPrepareMutation(guarded, keys[2], normalized, id, document, expected, proposed!, null, args, true, prior);
+                        token.ThrowIfCancellationRequested();
+                        if ((long)await ExecuteMutation(store, guarded).NoSync() == 1)
+                        {
+                            queue.Previous = args;
+                            return true;
+                        }
+                    }
+                    token.ThrowIfCancellationRequested();
+                }
+                // The script may commit. Always observe its outcome after submission.
+                RedisResult result = await store.ScriptEvaluateAsync(MutationSnapshotScript, keys, args).NoSync();
+                if (result.Resp2Type == ResultType.Integer)
+                {
+                    bool committed = (int)result == 1;
+                    if (queue is not null && committed) queue.Previous = args;
+                    return committed;
+                }
+                var snapshot = (RedisResult[])result!;
+                bool matched = snapshot[1].IsNull;
+                string[] paths = matched ? [] : (string[])snapshot[1]!;
+                RedisBatchIndex[]? indexes = matched ? proposed : RememberSchema(paths);
+                var rows = snapshot.Length == 3 ? (RedisResult[])snapshot[2]! : null;
+                RedisBatchCommands commands = TakeMutationCommands();
+                if (mode == "add" || indexes is null || rows is null ||
+                    !TryPrepareMutation(commands, keys[2], normalized, id, document, expected, indexes, (RedisResult[])rows[0]!, args, matched))
+                {
+                    commands.Version(Version, (RedisValue)snapshot[0], changed: true);
+                    await PrepareWrites(store, [new Abstractions.Transactions.LibrarianWrite("unused", id, document)], paths,
+                        commands, token, args.Length == 1 ? null : (string?)args[4], rows).NoSync();
+                }
+                token.ThrowIfCancellationRequested();
+                long outcome = (long)await ExecuteMutation(store, commands).NoSync();
+                if (outcome == 1)
+                {
+                    if (queue is not null && matched) queue.Previous = args;
+                    return true;
+                }
+                if (outcome == -1) return false;
             }
-            token.ThrowIfCancellationRequested();
-            long outcome = (long)await ExecuteMutation(store, commands).NoSync();
-            if (outcome == 1) return true;
-            if (outcome == -1) return false;
+        }
+        finally
+        {
+            if (queue is not null)
+            {
+                lease.Dispose();
+                LeaveQueue(normalized, queue);
+            }
         }
     }
 
@@ -242,7 +326,7 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
         await Mutate("update", id, document, cancellationToken).NoSync() ? document : null;
 
     public async ValueTask<string> UpdateItemStrict(string id, string document, CancellationToken cancellationToken = default) =>
-        await UpdateItem(id, document, cancellationToken).NoSync() ?? throw new KeyNotFoundException($"Document '{id}' does not exist.");
+        await Mutate("update", id, document, cancellationToken).NoSync() ? document : throw new KeyNotFoundException($"Document '{id}' does not exist.");
 
     public async ValueTask DeleteItem(string id, CancellationToken cancellationToken = default) =>
         _ = await Mutate("delete", id, null, cancellationToken).NoSync();
@@ -260,23 +344,27 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
     public async ValueTask<List<string>> GetAllItems(CancellationToken cancellationToken = default)
     {
         IDatabase store = await Store(cancellationToken).NoSync();
-        RedisValue[] values = await ReadSetFields(store, Ids, ["json"], cancellationToken).NoSync();
-        return values.Select(value => value.ToString()).ToList();
+        var (_, _, values) = await ReadSetFields(store, Ids, JsonFields, cancellationToken).NoSync();
+        var items = new List<string>(values.Length);
+        foreach (RedisResult value in values) items.Add(((RedisValue)value).ToString());
+        return items;
     }
 
     public async ValueTask<List<string>> GetAllIds(CancellationToken cancellationToken = default)
     {
         IDatabase store = await Store(cancellationToken).NoSync();
-        RedisValue[] values = await ReadSetFields(store, Ids, ["id"], cancellationToken).NoSync();
-        return values.Select(value => value.ToString()).ToList();
+        var (_, _, values) = await ReadSetFields(store, Ids, ["id"], cancellationToken).NoSync();
+        var items = new List<string>(values.Length);
+        foreach (RedisResult value in values) items.Add(((RedisValue)value).ToString());
+        return items;
     }
 
     public async ValueTask<List<IdValuePair>> GetLibrarianItems(CancellationToken cancellationToken = default)
     {
         IDatabase store = await Store(cancellationToken).NoSync();
-        RedisValue[] values = await ReadSetFields(store, Ids, ["id", "json"], cancellationToken).NoSync();
+        var (_, _, values) = await ReadSetFields(store, Ids, ["id", "json"], cancellationToken).NoSync();
         var items = new List<IdValuePair>(values.Length / 2);
-        for (var i = 0; i < values.Length; i += 2) items.Add(new IdValuePair { Id = values[i].ToString(), Value = values[i + 1].ToString() });
+        for (var i = 0; i < values.Length; i += 2) items.Add(new IdValuePair { Id = ((RedisValue)values[i]).ToString(), Value = ((RedisValue)values[i + 1]).ToString() });
         return items;
     }
 
@@ -342,14 +430,30 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
         }
     }
 
-    // Declare an empty compact index in one operation, before writers start. A
-    // populated container still needs the full, version-checked backfill below.
-    private const string DeclareCompactIndex = """
+    private const string DeclareEmptyIndex = """
         if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 1 then return 1 end
         if redis.call('SCARD', KEYS[2]) ~= 0 then return 0 end
+        if ARGV[2] == '' then redis.call('INCR', KEYS[4])
+        else redis.call('SET', KEYS[4], ARGV[2]) end
         redis.call('SADD', KEYS[3], ARGV[1])
         redis.call('SADD', KEYS[1], ARGV[1])
-        redis.call('SET', KEYS[4], ARGV[2])
+        return 1
+        """;
+
+    // Limit the size of each script request. Every document and bucket key is
+    // explicit for cluster routing. The transaction publishes all chunks together.
+    private const int BackfillChunkSize = 32;
+    private const string BackfillIndexScript = """
+        local distinct = KEYS[3] ~= KEYS[1]
+        for p = 3, #ARGV, 2 do
+            local id, value = ARGV[p], ARGV[p+1]
+            local member = value .. "!" .. id
+            redis.call("HSET", KEYS[p+1], ARGV[1], value, ARGV[2], member)
+            redis.call("ZADD", KEYS[1], 0, member)
+            redis.call("SADD", KEYS[2], id)
+            if distinct then redis.call("ZADD", KEYS[3], 0, value) end
+            redis.call("SADD", KEYS[p+2], id)
+        end
         return 1
         """;
 
@@ -360,40 +464,58 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
         for (var attempt = 0; ; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (attempt == 0 && _database.UseCompactStorage && _lastBatchSchema is null)
+            if (_lastBatchSchema is { Length: > 0 })
             {
-                if ((long)await store.ScriptEvaluateAsync(DeclareCompactIndex, [Schema, Ids, SortSchema, Version],
-                        [fieldPath, Guid.NewGuid().ToString("N")]).WaitAsync(cancellationToken).NoSync() == 1) return;
+                if (await store.SetContainsAsync(Schema, fieldPath).WaitAsync(cancellationToken).NoSync()) return;
             }
-            else if (await store.SetContainsAsync(Schema, fieldPath).WaitAsync(cancellationToken).NoSync()) return;
-            RedisValue version = await store.StringGetAsync(Version).WaitAsync(cancellationToken).NoSync();
-            RedisValue[] documents = await ReadSetFields(store, Ids, ["#", "json"], cancellationToken).NoSync();
+            else if ((long)await store.ScriptEvaluateAsync(DeclareEmptyIndex, [Schema, Ids, SortSchema, Version],
+                         [fieldPath, _database.UseCompactStorage ? Guid.NewGuid().ToString("N") : ""]).WaitAsync(cancellationToken).NoSync() == 1)
+                return;
+            var (version, ids, documents) = await ReadSetFields(store, Ids, JsonFields, cancellationToken, window: 64).NoSync();
             var entries = new List<(string Id, string Value)>();
-            for (var i = 0; i < documents.Length; i += 2)
+            for (var i = 0; i < documents.Length; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                using JsonDocument json = JsonDocument.Parse(documents[i + 1].ToString());
+                using JsonDocument json = JsonDocument.Parse((byte[])documents[i]!);
                 string? value = RedisIndexValue.Read(json.RootElement, fieldPath);
-                if (value is not null) entries.Add((documents[i].ToString(), value));
+                if (value is not null) entries.Add((ids[i], value));
             }
             cancellationToken.ThrowIfCancellationRequested();
+            var index = new RedisBatchIndex(_prefix, fieldPath, _database.UseCompactStorage);
             ITransaction transaction = Transaction(store, version);
-            var commands = new List<Task>();
-            foreach ((string Id, string Value) entry in entries)
-            {
-                commands.Add(transaction.HashSetAsync(Document(entry.Id), Field(fieldPath), entry.Value));
-                commands.Add(transaction.HashSetAsync(Document(entry.Id), SortField(fieldPath), entry.Value + "!" + entry.Id));
-                commands.Add(transaction.SortedSetAddAsync(Index(fieldPath), entry.Value + "!" + entry.Id, 0));
-                if (!_database.UseCompactStorage) commands.Add(transaction.SortedSetAddAsync(Distinct(fieldPath), entry.Value, 0));
-                commands.Add(transaction.SetAddAsync(Bucket(fieldPath, entry.Value), entry.Id));
-                commands.Add(transaction.SetAddAsync(Present(fieldPath), entry.Id));
-            }
+            var commands = new List<Task>(entries.Count / BackfillChunkSize + 4);
+            for (int start = 0; start < entries.Count; start += BackfillChunkSize)
+                commands.Add(BackfillChunk(transaction, index, entries, start));
             commands.Add(transaction.SetAddAsync(Schema, fieldPath));
             commands.Add(transaction.SetAddAsync(SortSchema, fieldPath));
             commands.Add(ChangeVersion(transaction));
             if (await Commit(transaction, commands).NoSync()) return;
             await RetryIndexConflict(attempt, cancellationToken).NoSync();
         }
+    }
+
+    private Task<RedisResult> BackfillChunk(ITransaction transaction, RedisBatchIndex index,
+        List<(string Id, string Value)> entries, int start)
+    {
+        int count = Math.Min(BackfillChunkSize, entries.Count - start);
+        var keys = new RedisKey[3 + 2 * count];
+        keys[0] = index.Index;
+        keys[1] = index.Present;
+        keys[2] = _database.UseCompactStorage ? index.Index : index.Distinct;
+        var args = new RedisValue[2 + 2 * count];
+        args[0] = index.Field;
+        args[1] = index.SortField;
+        for (int i = 0; i < count; i++)
+        {
+            var (id, value) = entries[start + i];
+            int p = 2 + 2 * i;
+            keys[p + 1] = Document(id);
+            keys[p + 2] = index.Bucket(value);
+            args[p] = id;
+            args[p + 1] = value;
+        }
+        // MULTI cannot recover a script cache miss after EXEC.
+        return transaction.ScriptEvaluateAsync(BackfillIndexScript, keys, args, CommandFlags.NoScriptCache);
     }
 
     private static async ValueTask RetryIndexConflict(int attempt, CancellationToken token)
@@ -518,12 +640,12 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
             if ((long)snapshot[1] == 1)
             {
                 // Sparse matches: read only sort fields, rather than scanning the entire ordered index.
-                RedisValue[]? sortValues = await ReadFields(store, version, ids, [SortField(plan.Order!)], cancellationToken).NoSync();
+                var sortValues = (RedisResult[]?)await ReadFields(store, version, ids, [SortField(plan.Order!)], cancellationToken).NoSync();
                 if (sortValues is null) { await RetryIndexConflict(attempt, cancellationToken).NoSync(); continue; }
                 var order = Enumerable.Range(0, ids.Length);
                 ids = (plan.Descending
-                    ? order.OrderByDescending(i => sortValues[i].ToString(), StringComparer.Ordinal)
-                    : order.OrderBy(i => sortValues[i].ToString(), StringComparer.Ordinal))
+                    ? order.OrderByDescending(i => ((RedisValue)sortValues[i]).ToString(), StringComparer.Ordinal)
+                    : order.OrderBy(i => ((RedisValue)sortValues[i]).ToString(), StringComparer.Ordinal))
                     .Skip(plan.Skip).Take(plan.Take).Select(i => ids[i]).ToArray();
             }
             RedisResult? documents = await ReadQueryDocuments(store, version, ids, cancellationToken).NoSync();
