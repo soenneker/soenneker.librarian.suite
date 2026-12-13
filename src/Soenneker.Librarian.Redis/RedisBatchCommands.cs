@@ -17,7 +17,21 @@ internal sealed class RedisBatchCommands(bool compactStorage)
         p = p + 1
         for i = 1, guards do
             local key, kind, expected = KEYS[tonumber(ARGV[p])], ARGV[p + 1], ARGV[p + 2]
-            if kind == 'indexed-row' then
+            if kind == 'indexed-insert' then
+                local n = tonumber(expected)
+                local paths = redis.call('SMEMBERS', key)
+                if #paths ~= n then return 0 end
+                for j = 1, n do
+                    if paths[j] ~= ARGV[p+3+j] then return 0 end
+                end
+                local doc = KEYS[tonumber(ARGV[p+3])]
+                if redis.call('EXISTS', doc) ~= 0 then
+                    if redis.call('HGET', doc, 'json') then return -1 end
+                    -- A partial hash needs the full snapshot to reconcile existing fields.
+                    return 0
+                end
+                p = p + 1 + n
+            elseif kind == 'indexed-row' then
                 local n = tonumber(expected)
                 local paths = redis.call('SMEMBERS', key)
                 if #paths ~= n then return 0 end
@@ -194,6 +208,19 @@ internal sealed class RedisBatchCommands(bool compactStorage)
     private int _guardCount;
     private List<int>? _versionKeys;
 
+    // Execute copies both argument arrays. Retain only bounded scratch space, never document data.
+    internal bool Reset()
+    {
+        if (_keys.Capacity > 256 || _guards.Capacity > 512 || _commands.Capacity > 1024) return false;
+        _keys.Clear();
+        _keyIndexes.Clear();
+        _guards.Clear();
+        _commands.Clear();
+        _versionKeys?.Clear();
+        _guardCount = 0;
+        return true;
+    }
+
     private void ChangeVersion(int key)
     {
         if (compactStorage)
@@ -205,12 +232,12 @@ internal sealed class RedisBatchCommands(bool compactStorage)
         }
     }
 
-    internal void HashFields(RedisKey key, LibrarianCondition[] conditions, LibrarianWrite[] writes)
+    internal void HashFields(RedisKey key, List<LibrarianCondition> conditions, List<LibrarianWrite> writes)
     {
         int index = Key(key);
-        for (int start = 0; start < conditions.Length; start += 64)
+        for (int start = 0; start < conditions.Count; start += 64)
         {
-            int count = Math.Min(64, conditions.Length - start);
+            int count = Math.Min(64, conditions.Count - start);
             _guards.Add(index);
             _guards.Add("hash");
             _guards.Add(count);
@@ -223,7 +250,7 @@ internal sealed class RedisBatchCommands(bool compactStorage)
             }
             _guardCount++;
         }
-        for (int i = 0; i < writes.Length;)
+        for (int i = 0; i < writes.Count;)
         {
             bool remove = writes[i].Value is null;
             _commands.Add(remove ? "hash-delete" : "hash-set");
@@ -235,7 +262,7 @@ internal sealed class RedisBatchCommands(bool compactStorage)
                 var write = writes[i++];
                 _commands.Add(write.Id.ToUpperInvariant());
                 if (!remove) _commands.Add(write.Value!);
-            } while (i < writes.Length && (writes[i].Value is null) == remove && _commands.Count - count < 128);
+            } while (i < writes.Count && (writes[i].Value is null) == remove && _commands.Count - count < 128);
             _commands[count] = _commands.Count - count - 1;
         }
     }
@@ -247,6 +274,17 @@ internal sealed class RedisBatchCommands(bool compactStorage)
         _keys.Add(key);
         _keyIndexes.Add(key, index);
         return index;
+    }
+
+    internal void IndexedInsert(RedisKey schema, RedisKey version, RedisKey document, string[] paths)
+    {
+        _guardCount++;
+        _guards.Add(Key(schema));
+        _guards.Add("indexed-insert");
+        _guards.Add(paths.Length);
+        _guards.Add(Key(document));
+        foreach (string path in paths) _guards.Add(path);
+        ChangeVersion(Key(version));
     }
 
     internal void IndexedRow(RedisKey schema, RedisKey version, RedisKey document, string expected,
@@ -331,7 +369,7 @@ internal sealed class RedisBatchCommands(bool compactStorage)
 
     internal Task<RedisResult> Execute(IDatabase store)
     {
-        if (_versionKeys is { } keys)
+        if (_versionKeys is { Count: > 0 } keys)
         {
             string revision = Guid.NewGuid().ToString("N");
             for (int offset = 0; offset < keys.Count; offset += 64)

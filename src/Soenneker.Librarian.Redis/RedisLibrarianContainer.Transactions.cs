@@ -101,24 +101,24 @@ public sealed partial class RedisLibrarianContainer
 
     // For a guarded update the caller already supplied the old JSON. Propose its index
     // deltas locally, then verify the schema, old fields and exact JSON inside the commit.
-    internal bool TryPrepareIndexedRow(LibrarianCondition[] conditions, LibrarianWrite[] writes, RedisBatchCommands commands)
+    internal bool TryPrepareIndexedRow(List<LibrarianCondition> conditions, List<LibrarianWrite> writes, RedisBatchCommands commands)
     {
-        if (_lastBatchSchema is not { Length: > 0 and <= 32 } paths || writes.Length != 1 || conditions.Length != 1 ||
-            conditions[0].ExpectedValue is not { } expected ||
+        if (_lastBatchSchema is not { Length: > 0 and <= 32 } paths || writes.Count != 1 || conditions.Count != 1 ||
             conditions[0].Id != writes[0].Id)
             return false;
 
         ObjectDisposedException.ThrowIf(_disposed.Value, this);
         LibrarianWrite write = writes[0];
-        var previous = new string?[paths.Length];
+        string? expected = conditions[0].ExpectedValue;
+        var previous = expected is null ? null : new string?[paths.Length];
         var next = new string?[paths.Length];
         try
         {
-            using JsonDocument old = JsonDocument.Parse(expected);
+            using JsonDocument? old = expected is null ? null : JsonDocument.Parse(expected);
             using JsonDocument? updated = write.Value is null ? null : JsonDocument.Parse(write.Value);
             for (int i = 0; i < paths.Length; i++)
             {
-                previous[i] = RedisIndexValue.Read(old.RootElement, paths[i]);
+                if (old is not null) previous![i] = RedisIndexValue.Read(old.RootElement, paths[i]);
                 next[i] = updated is null ? null : RedisIndexValue.Read(updated.RootElement, paths[i]);
             }
         }
@@ -130,21 +130,27 @@ public sealed partial class RedisLibrarianContainer
 
         string id = Id(write.Id);
         RedisKey document = Document(id);
-        string[] fields = Array.ConvertAll(paths, Field);
-        commands.IndexedRow(Schema, Version, document, expected, paths, fields, previous);
+        string[]? fields = null;
+        if (expected is null)
+            commands.IndexedInsert(Schema, Version, document, paths);
+        else
+        {
+            fields = Array.ConvertAll(paths, Field);
+            commands.IndexedRow(Schema, Version, document, expected, paths, fields, previous!);
+        }
         for (int i = 0; i < paths.Length; i++)
-            AddIndexChange(commands, document, id, paths[i], fields[i], previous[i], next[i], write.Value is null);
-        commands.Write(document, Ids, id, write.Id, write.Value, hasId: true);
+            AddIndexChange(commands, document, id, paths[i], fields?[i] ?? Field(paths[i]), previous?[i], next[i], write.Value is null);
+        commands.Write(document, Ids, id, write.Id, write.Value, hasId: expected is not null);
         return true;
     }
 
     internal void AppendBatchRead(List<RedisKey> keys, List<RedisValue> arguments,
-        LibrarianCondition[] conditions, LibrarianWrite[] writes)
+        List<LibrarianCondition> conditions, List<LibrarianWrite> writes)
     {
         keys.Add(Version);
         keys.Add(Schema);
-        arguments.Add(conditions.Length);
-        arguments.Add(writes.Length);
+        arguments.Add(conditions.Count);
+        arguments.Add(writes.Count);
         foreach (LibrarianCondition condition in conditions)
         {
             keys.Add(BatchDocument(condition.Id));

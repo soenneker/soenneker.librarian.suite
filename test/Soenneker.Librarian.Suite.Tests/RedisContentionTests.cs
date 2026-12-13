@@ -71,6 +71,26 @@ public class RedisContentionTests
     }
 
     [Test]
+    public async Task Guarded_index_insert_rechecks_absence_and_remote_schema(CancellationToken ct)
+    {
+        await using var fixture = new RedisPersistenceFixture();
+        var rows = await fixture.Database.GetContainer("indexed", ct);
+        await rows.EnsureIndex("rank", ct);
+        const string value = """{"rank":3,"name":"new"}""";
+        LibrarianBatch Insert(string id) => new([new("indexed", id, value)], [new("indexed", id, null)]);
+        if (!await fixture.Database.Execute(Insert("seed"), ct)) throw new Exception("Initial insert failed.");
+        await using var peer = fixture.CreateDatabase();
+        var remote = await peer.GetContainer("indexed", ct);
+        await remote.EnsureIndex("name", ct);
+        if (!await fixture.Database.Execute(Insert("next"), ct)) throw new Exception("Schema refresh failed.");
+        bool[] results = await Task.WhenAll(fixture.Database.Execute(Insert("race"), ct).AsTask(),
+            fixture.Database.Execute(Insert("race"), ct).AsTask());
+        if (results[0] == results[1] || await rows.CountByIndex("rank", 3, ct) != 3 ||
+            await rows.CountByIndex("name", "new", ct) != 3)
+            throw new Exception("Concurrent insert lost its guard or index membership.");
+    }
+
+    [Test]
     public async Task Guarded_index_update_refreshes_a_schema_changed_by_another_host(CancellationToken ct)
     {
         await using var fixture = new RedisPersistenceFixture();

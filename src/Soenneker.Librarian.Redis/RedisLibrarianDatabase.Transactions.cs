@@ -13,6 +13,7 @@ namespace Soenneker.Librarian.Redis;
 
 public sealed partial class RedisLibrarianDatabase
 {
+    private RedisBatchCommands? _spareCommands;
     private static readonly Meter Meter = new("Soenneker.Librarian.Redis");
     private static readonly Counter<long> BatchConflicts = Meter.CreateCounter<long>("librarian.redis.batch.conflicts");
 
@@ -72,25 +73,25 @@ public sealed partial class RedisLibrarianDatabase
         ArgumentNullException.ThrowIfNull(batch);
         batch.ValidateConcurrency(supportsVersions: false);
         using var slot = await _batchSlots.Acquire(cancellationToken).NoSync();
-        string[] names = batch.Writes.Select(write => write.Container).Concat(batch.Conditions.Select(condition => condition.Container))
-            .Distinct(StringComparer.Ordinal).ToArray();
-        var containers = new Dictionary<string, RedisLibrarianContainer>(names.Length, StringComparer.Ordinal);
+        var groups = RedisBatchGroup.Collect(batch);
         using (await _gate.Lock(cancellationToken).NoSync())
         {
             ObjectDisposedException.ThrowIf(_disposed.Value, this);
-            if (names.Length == 0 && increments.Length == 0) return true;
-            foreach (string name in names)
+            if (groups.Count == 0 && increments.Length == 0) return true;
+            foreach (RedisBatchGroup group in groups.Values)
             {
+                string name = group.Name;
                 if (!_containers.TryGetValue(name, out var container))
                     _containers.Add(name, container = new RedisLibrarianContainer(name, this));
-                containers.Add(name, (RedisLibrarianContainer)container);
+                group.Container = (RedisLibrarianContainer)container;
             }
             lock (_batchLifetime) _activeBatches++;
         }
+        RedisBatchCommands? commands = null;
         try
         {
             IDatabase store = await GetStore(cancellationToken).NoSync();
-            bool usesHash = hashCollection is not null && containers.ContainsKey(hashCollection);
+            bool usesHash = hashCollection is not null && groups.ContainsKey(hashCollection);
             if (batch.Writes.Count == 0 && !usesHash && increments.Length == 0)
             {
                 var keys = new RedisKey[batch.Conditions.Count];
@@ -98,7 +99,7 @@ public sealed partial class RedisLibrarianDatabase
                 for (var i = 0; i < keys.Length; i++)
                 {
                     LibrarianCondition condition = batch.Conditions[i];
-                    keys[i] = containers[condition.Container].BatchDocument(condition.Id);
+                    keys[i] = groups[condition.Container].Container.BatchDocument(condition.Id);
                     values[i * 2] = condition.ExpectedValue is null ? "0" : "1";
                     values[i * 2 + 1] = condition.ExpectedValue ?? "";
                 }
@@ -107,55 +108,49 @@ public sealed partial class RedisLibrarianDatabase
                 if (result < 0) RecordConditionConflict(batch.Conditions[checked((int)-result - 1)]);
                 return result == 1;
             }
-            // Group once; optimistic retries reuse the immutable input groups.
-            ILookup<string, LibrarianWrite> writesByContainer = batch.Writes.ToLookup(write => write.Container, StringComparer.Ordinal);
-            ILookup<string, LibrarianCondition> conditionsByContainer = batch.Conditions.ToLookup(condition => condition.Container, StringComparer.Ordinal);
-            var writes = new LibrarianWrite[names.Length][];
-            var conditions = new LibrarianCondition[names.Length][];
-            for (var i = 0; i < names.Length; i++)
-            {
-                writes[i] = writesByContainer[names[i]].ToArray();
-                conditions[i] = conditionsByContainer[names[i]].ToArray();
-            }
+            RedisBatchGroup[] ordered = groups.Values.ToArray();
             for (var attempt = 0; ; attempt++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var commands = new RedisBatchCommands(UseCompactStorage);
+                if (commands is null)
+                    commands = Interlocked.Exchange(ref _spareCommands, null) ?? new RedisBatchCommands(UseCompactStorage);
+                else if (!commands.Reset())
+                    commands = new RedisBatchCommands(UseCompactStorage);
                 const int pipelineSize = 8;
-                for (int offset = 0; offset < names.Length; offset += pipelineSize)
+                for (int offset = 0; offset < ordered.Length; offset += pipelineSize)
                 {
-                    int count = Math.Min(pipelineSize, names.Length - offset);
+                    int count = Math.Min(pipelineSize, ordered.Length - offset);
                     List<RedisKey>? keys = null;
                     List<RedisValue>? args = null;
-                    var snapshotPositions = new int[count]; // -1 for prepared writes, otherwise one-based snapshot positions
                     int requested = 0;
                     for (int i = 0; i < count; i++)
                     {
-                        int j = offset + i;
-                        if (names[j] == hashCollection) continue;
-                        var container = containers[names[j]];
-                        if (attempt == 0 && container.TryPrepareIndexedRow(conditions[j], writes[j], commands))
+                        RedisBatchGroup group = ordered[offset + i];
+                        group.SnapshotPosition = 0;
+                        if (group.Name == hashCollection) continue;
+                        var container = group.Container;
+                        if (attempt == 0 && container.TryPrepareIndexedRow(group.Conditions, group.Writes, commands))
                         {
-                            snapshotPositions[i] = -1;
+                            group.SnapshotPosition = -1;
                             continue;
                         }
-                        if (!container.NeedsBatchSnapshot(writes[j].Length, attempt == 0)) continue;
-                        snapshotPositions[i] = ++requested;
-                        container.AppendBatchRead(keys ??= [], args ??= [], conditions[j], writes[j]);
+                        if (!container.NeedsBatchSnapshot(group.Writes.Count, attempt == 0)) continue;
+                        group.SnapshotPosition = ++requested;
+                        container.AppendBatchRead(keys ??= [], args ??= [], group.Conditions, group.Writes);
                     }
                     RedisResult[] snapshots = keys is null ? [] : (RedisResult[])(await store.ScriptEvaluateAsync(
                         RedisLibrarianContainer.PrepareBatchScript, keys.ToArray(), args!.ToArray()).WaitAsync(cancellationToken).NoSync())!;
                     for (int i = 0; i < count; i++)
                     {
-                        int j = offset + i;
-                        int position = snapshotPositions[i];
+                        RedisBatchGroup group = ordered[offset + i];
+                        int position = group.SnapshotPosition;
                         if (position < 0) continue;
-                        if (names[j] == hashCollection)
+                        if (group.Name == hashCollection)
                         {
-                            commands.HashFields(StoragePrefix + RedisIndexValue.KeySegment(names[j]) + ":fields", conditions[j], writes[j]);
+                            commands.HashFields(StoragePrefix + RedisIndexValue.KeySegment(group.Name) + ":fields", group.Conditions, group.Writes);
                             continue;
                         }
-                        if (!await containers[names[j]].PrepareBatch(store, conditions[j], writes[j], commands, cancellationToken,
+                        if (!await group.Container.PrepareBatch(store, group.Conditions, group.Writes, commands, cancellationToken,
                                 position == 0 ? null : snapshots[position - 1]).NoSync()) return false;
                     }
                 }
@@ -176,6 +171,10 @@ public sealed partial class RedisLibrarianDatabase
                 await Task.Delay(Random.Shared.Next(1, 10), cancellationToken).NoSync();
             }
         }
-        finally { EndBatch(); }
+        finally
+        {
+            if (commands?.Reset() == true) Interlocked.CompareExchange(ref _spareCommands, commands, null);
+            EndBatch();
+        }
     }
 }
