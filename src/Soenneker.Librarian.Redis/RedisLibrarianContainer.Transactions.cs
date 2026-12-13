@@ -12,7 +12,21 @@ namespace Soenneker.Librarian.Redis;
 
 public sealed partial class RedisLibrarianContainer
 {
-    private volatile string[]? _lastBatchSchema;
+    private volatile RedisBatchIndex[]? _lastBatchSchema;
+
+    private RedisBatchIndex[]? RememberSchema(string[] paths)
+    {
+        // The single-row optimization is bounded. Always verify its hint at commit.
+        if (paths.Length > 32) { return _lastBatchSchema = null; }
+        var cached = _lastBatchSchema;
+        if (cached?.Length == paths.Length)
+        {
+            int i = 0;
+            while (i < paths.Length && cached[i].Path == paths[i]) i++;
+            if (i == paths.Length) return cached;
+        }
+        return _lastBatchSchema = Array.ConvertAll(paths, path => new RedisBatchIndex(_prefix, path, _database.UseCompactStorage));
+    }
 
     internal RedisKey BatchDocument(string id) => Document(Id(id));
 
@@ -103,23 +117,33 @@ public sealed partial class RedisLibrarianContainer
     // deltas locally, then verify the schema, old fields and exact JSON inside the commit.
     internal bool TryPrepareIndexedRow(List<LibrarianCondition> conditions, List<LibrarianWrite> writes, RedisBatchCommands commands)
     {
-        if (_lastBatchSchema is not { Length: > 0 and <= 32 } paths || writes.Count != 1 || conditions.Count != 1 ||
-            conditions[0].Id != writes[0].Id)
+        return _lastBatchSchema is { Length: > 0 } paths && TryPrepareIndexedRow(conditions, writes, commands, paths, null);
+    }
+
+    private bool TryPrepareIndexedRow(List<LibrarianCondition> conditions, List<LibrarianWrite> writes,
+        RedisBatchCommands commands, RedisBatchIndex[] paths, RedisResult[]? rows)
+    {
+        if (writes.Count != 1 || conditions.Count != 1 || conditions[0].Id != writes[0].Id)
             return false;
 
         ObjectDisposedException.ThrowIf(_disposed.Value, this);
         LibrarianWrite write = writes[0];
         string? expected = conditions[0].ExpectedValue;
+        // After a schema refresh, fence the observed row instead of the whole container.
+        // Inserts and partial hashes still need the versioned snapshot for reconciliation.
+        var observed = rows is null ? null : (RedisResult[])rows[0]!;
+        if (observed is not null && (expected is null || (int)observed[paths.Length] == 0)) return false;
         var previous = expected is null ? null : new string?[paths.Length];
         var next = new string?[paths.Length];
         try
         {
-            using JsonDocument? old = expected is null ? null : JsonDocument.Parse(expected);
+            using JsonDocument? old = expected is null || observed is not null ? null : JsonDocument.Parse(expected);
             using JsonDocument? updated = write.Value is null ? null : JsonDocument.Parse(write.Value);
             for (int i = 0; i < paths.Length; i++)
             {
-                if (old is not null) previous![i] = RedisIndexValue.Read(old.RootElement, paths[i]);
-                next[i] = updated is null ? null : RedisIndexValue.Read(updated.RootElement, paths[i]);
+                if (observed is not null) previous![i] = (string?)observed[i];
+                else if (old is not null) previous![i] = RedisIndexValue.Read(old.RootElement, paths[i].Path);
+                next[i] = updated is null ? null : RedisIndexValue.Read(updated.RootElement, paths[i].Path);
             }
         }
         catch (Exception ex) when (ex is JsonException or ArgumentException)
@@ -130,16 +154,18 @@ public sealed partial class RedisLibrarianContainer
 
         string id = Id(write.Id);
         RedisKey document = Document(id);
-        string[]? fields = null;
         if (expected is null)
             commands.IndexedInsert(Schema, Version, document, paths);
         else
-        {
-            fields = Array.ConvertAll(paths, Field);
-            commands.IndexedRow(Schema, Version, document, expected, paths, fields, previous!);
-        }
+            commands.IndexedRow(Schema, Version, document, expected, paths, previous!);
         for (int i = 0; i < paths.Length; i++)
-            AddIndexChange(commands, document, id, paths[i], fields?[i] ?? Field(paths[i]), previous?[i], next[i], write.Value is null);
+        {
+            string? old = previous?[i];
+            if (old == next[i]) continue;
+            RedisBatchIndex path = paths[i];
+            commands.Index(document, path.Index, path.Distinct, path.Present, path.Bucket(old), path.Bucket(next[i]),
+                path.Field, path.SortField, id, old, next[i], write.Value is null);
+        }
         commands.Write(document, Ids, id, write.Id, write.Value, hasId: expected is not null);
         return true;
     }
@@ -160,8 +186,8 @@ public sealed partial class RedisLibrarianContainer
         foreach (LibrarianWrite write in writes) keys.Add(BatchDocument(write.Id));
     }
 
-    internal async ValueTask<bool> PrepareBatch(IDatabase store, IReadOnlyList<LibrarianCondition> conditions,
-        IReadOnlyList<LibrarianWrite> writes, RedisBatchCommands commands, CancellationToken token, RedisResult? snapshot)
+    internal async ValueTask<bool> PrepareBatch(IDatabase store, List<LibrarianCondition> conditions,
+        List<LibrarianWrite> writes, RedisBatchCommands commands, CancellationToken token, RedisResult? snapshot)
     {
         ObjectDisposedException.ThrowIf(_disposed.Value, this);
         if (writes.Count == 0)
@@ -184,13 +210,14 @@ public sealed partial class RedisLibrarianContainer
         }
         var version = (RedisValue)parts[0];
         var paths = (string[])parts[1]!;
-        _lastBatchSchema = paths;
+        RedisBatchIndex[]? schema = RememberSchema(paths);
+        var rows = parts.Length == 3 ? (RedisResult[])parts[2]! : null;
         if (paths.Length == 0)
             AddUnindexedWrites();
-        else
+        else if (schema is null || rows is null || !TryPrepareIndexedRow(conditions, writes, commands, schema, rows))
         {
             commands.Version(Version, version, changed: true);
-            await PrepareWrites(store, writes, paths, commands, token, snapshotFields: parts.Length == 3 ? (RedisResult[])parts[2]! : null).NoSync();
+            await PrepareWrites(store, writes, paths, commands, token, snapshotFields: rows).NoSync();
         }
         return true;
 

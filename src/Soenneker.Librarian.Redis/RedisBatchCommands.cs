@@ -20,9 +20,9 @@ internal sealed class RedisBatchCommands(bool compactStorage)
             if kind == 'indexed-insert' then
                 local n = tonumber(expected)
                 local paths = redis.call('SMEMBERS', key)
-                if #paths ~= n then return 0 end
+                if #paths ~= n then return -2 end
                 for j = 1, n do
-                    if paths[j] ~= ARGV[p+3+j] then return 0 end
+                    if paths[j] ~= ARGV[p+3+j] then return -2 end
                 end
                 local doc = KEYS[tonumber(ARGV[p+3])]
                 if redis.call('EXISTS', doc) ~= 0 then
@@ -34,12 +34,12 @@ internal sealed class RedisBatchCommands(bool compactStorage)
             elseif kind == 'indexed-row' then
                 local n = tonumber(expected)
                 local paths = redis.call('SMEMBERS', key)
-                if #paths ~= n then return 0 end
+                if #paths ~= n then return -2 end
                 local doc = KEYS[tonumber(ARGV[p+3])]
                 local fields = {'json', 'id'}
                 for j = 1, n do
                     local i = p+5+(j-1)*3
-                    if paths[j] ~= ARGV[i] then return 0 end
+                    if paths[j] ~= ARGV[i] then return -2 end
                     fields[j+2] = ARGV[i+1]
                 end
                 local row = redis.call('HMGET', doc, unpack(fields))
@@ -88,7 +88,7 @@ internal sealed class RedisBatchCommands(bool compactStorage)
                 for j = first, last do
                     local key = emptyKeys[j]
                     if emptyKinds[j] == 'schema-empty' then
-                        if not allMissing and redis.call('SCARD', key) ~= 0 then return 0 end
+                        if not allMissing and redis.call('SCARD', key) ~= 0 then return -2 end
                     elseif allMissing or redis.call('EXISTS', key) == 0 then
                         absent = absent or {}
                         absent[key] = true
@@ -276,19 +276,19 @@ internal sealed class RedisBatchCommands(bool compactStorage)
         return index;
     }
 
-    internal void IndexedInsert(RedisKey schema, RedisKey version, RedisKey document, string[] paths)
+    internal void IndexedInsert(RedisKey schema, RedisKey version, RedisKey document, RedisBatchIndex[] paths)
     {
         _guardCount++;
         _guards.Add(Key(schema));
         _guards.Add("indexed-insert");
         _guards.Add(paths.Length);
         _guards.Add(Key(document));
-        foreach (string path in paths) _guards.Add(path);
+        foreach (RedisBatchIndex path in paths) _guards.Add(path.Path);
         ChangeVersion(Key(version));
     }
 
     internal void IndexedRow(RedisKey schema, RedisKey version, RedisKey document, string expected,
-        string[] paths, string[] fields, string?[] previous)
+        RedisBatchIndex[] paths, string?[] previous)
     {
         _guardCount++;
         _guards.Add(Key(schema));
@@ -298,8 +298,8 @@ internal sealed class RedisBatchCommands(bool compactStorage)
         _guards.Add(expected);
         for (int i = 0; i < paths.Length; i++)
         {
-            _guards.Add(paths[i]);
-            _guards.Add(fields[i]);
+            _guards.Add(paths[i].Path);
+            _guards.Add(paths[i].Field);
             _guards.Add(previous[i] ?? "");
         }
         ChangeVersion(Key(version));

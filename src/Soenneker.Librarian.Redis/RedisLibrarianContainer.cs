@@ -231,6 +231,17 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
         }
     }
 
+    // Declare an empty compact index in one operation, before writers start. A
+    // populated container still needs the full, version-checked backfill below.
+    private const string DeclareCompactIndex = """
+        if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 1 then return 1 end
+        if redis.call('SCARD', KEYS[2]) ~= 0 then return 0 end
+        redis.call('SADD', KEYS[3], ARGV[1])
+        redis.call('SADD', KEYS[1], ARGV[1])
+        redis.call('SET', KEYS[4], ARGV[2])
+        return 1
+        """;
+
     public async ValueTask EnsureIndex(string fieldPath, CancellationToken cancellationToken = default)
     {
         RedisIndexValue.ValidatePath(fieldPath);
@@ -238,7 +249,12 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
         for (var attempt = 0; ; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (await store.SetContainsAsync(Schema, fieldPath).WaitAsync(cancellationToken).NoSync()) return;
+            if (attempt == 0 && _database.UseCompactStorage && _lastBatchSchema is null)
+            {
+                if ((long)await store.ScriptEvaluateAsync(DeclareCompactIndex, [Schema, Ids, SortSchema, Version],
+                        [fieldPath, Guid.NewGuid().ToString("N")]).WaitAsync(cancellationToken).NoSync() == 1) return;
+            }
+            else if (await store.SetContainsAsync(Schema, fieldPath).WaitAsync(cancellationToken).NoSync()) return;
             RedisValue version = await store.StringGetAsync(Version).WaitAsync(cancellationToken).NoSync();
             RedisValue[] documents = await ReadSetFields(store, Ids, ["#", "json"], cancellationToken).NoSync();
             var entries = new List<(string Id, string Value)>();

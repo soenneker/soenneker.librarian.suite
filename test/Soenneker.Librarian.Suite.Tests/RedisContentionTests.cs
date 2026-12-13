@@ -91,6 +91,86 @@ public class RedisContentionTests
     }
 
     [Test]
+    public async Task Failed_preparation_does_not_leak_writes_into_the_next_batch(CancellationToken ct)
+    {
+        await using var fixture = new RedisPersistenceFixture();
+        var db = fixture.Database;
+        var pending = await db.GetContainer("pending", ct);
+        var indexed = await db.GetContainer("indexed", ct);
+        await indexed.EnsureIndex("rank", ct);
+        try
+        {
+            await db.Execute(new([new("pending", "discard", "{}"), new("indexed", "bad", "{")]), ct);
+            throw new Exception("Malformed indexed data was accepted.");
+        }
+        catch (System.Text.Json.JsonException) { }
+
+        if (!await db.Execute(new([new("other", "saved", "{}")]), ct) ||
+            await pending.CountItems(ct) != 0 || await indexed.CountItems(ct) != 0 ||
+            await (await db.GetContainer("other", ct)).GetItem("saved", ct) != "{}")
+            throw new Exception("A failed batch contaminated the next transaction.");
+    }
+
+    [Test]
+    public async Task Guarded_rows_keep_escaped_index_names_and_original_ids(CancellationToken ct)
+    {
+        await using var fixture = new RedisPersistenceFixture();
+        var rows = await fixture.Database.GetContainer("items", ct);
+        const string path = "tag!雪";
+        await rows.EnsureIndex(path, ct);
+        const string first = """{"tag!雪":"a"}""", second = """{"tag!雪":"b"}""";
+        async Task Apply(string id, string? expected, string? value)
+        {
+            if (!await fixture.Database.Execute(new([new("items", id, value)], [new("items", id, expected)]), ct))
+                throw new Exception("Guarded write failed.");
+        }
+
+        await Apply("seed", null, first);
+        await Apply("MiXeD", null, first);
+        await Apply("MIXED", first, second);
+        if (await rows.CountByIndex(path, "a", ct) != 1 || await rows.CountByIndex(path, "b", ct) != 1 ||
+            !(await rows.GetAllIds(ct)).Contains("MiXeD"))
+            throw new Exception("Cached index names changed bucket membership or document identity.");
+        await Apply("mixed", second, null);
+        if (await rows.CountByIndex(path, "b", ct) != 0) throw new Exception("Deletion left a stale bucket.");
+    }
+
+    [Test]
+    public async Task Schema_refresh_ignores_peer_writes_but_rechecks_the_target(CancellationToken ct)
+    {
+        await using var fixture = new RedisPersistenceFixture();
+        var rows = await fixture.Database.GetContainer("indexed", ct);
+        await rows.EnsureIndex("rank", ct);
+        IDatabase wrapped = DispatchProxy.Create<IDatabase, ReadProxy>();
+        var proxy = (ReadProxy)wrapped;
+        proxy.Inner = await fixture.GetStore();
+        await using var database = new RedisLibrarianDatabase(fixture.Key, _ => ValueTask.FromResult(wrapped));
+        const string first = """{"rank":1,"name":"old"}""";
+        const string second = """{"rank":2,"name":"new"}""";
+        await database.Execute(new([new LibrarianWrite("indexed", "row", first)]), ct);
+        await rows.EnsureIndex("name", ct);
+        int snapshots = 0;
+        proxy.AfterBatchPrepare = async () =>
+        {
+            if (++snapshots == 1) await rows.AddItem("peer", first, ct);
+        };
+        var change = new LibrarianBatch([new("indexed", "row", second)], [new("indexed", "row", first)]);
+        if (!await database.Execute(change, ct) || snapshots != 1 ||
+            await rows.CountByIndex("name", "old", ct) != 1 || await rows.CountByIndex("name", "new", ct) != 1)
+            throw new Exception("An unrelated write invalidated the refreshed row or its indexes.");
+
+        await rows.EnsureIndex("extra", ct);
+        proxy.AfterBatchPrepare = async () =>
+        {
+            proxy.AfterBatchPrepare = null;
+            await rows.DeleteItem("row", ct);
+        };
+        var revert = new LibrarianBatch([new("indexed", "row", first)], [new("indexed", "row", second)]);
+        if (await database.Execute(revert, ct) || await rows.GetItem("row", ct) != null)
+            throw new Exception("A concurrent deletion was overwritten after schema refresh.");
+    }
+
+    [Test]
     public async Task Guarded_index_update_refreshes_a_schema_changed_by_another_host(CancellationToken ct)
     {
         await using var fixture = new RedisPersistenceFixture();
