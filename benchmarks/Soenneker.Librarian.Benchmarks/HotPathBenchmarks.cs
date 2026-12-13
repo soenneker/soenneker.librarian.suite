@@ -13,6 +13,19 @@ internal static class HotPathBenchmarks
         string[] json = Enumerable.Range(0, size).Select(i => $"{{\"score\":{i},\"group\":\"group-{i % 10}\",\"payload\":\"data\"}}").ToArray();
         for (int i = 0; i < size; i++) await container.AddItem(ids[i], json[i]);
         Console.WriteLine("Operation,MedianMicroseconds,BytesPerOperation");
+        foreach (int count in new[] { 1, 4, 8, 16, 32, 64 })
+        {
+            var writes = Enumerable.Range(0, count).Select(i => new LibrarianWrite("hotpaths", ids[i], json[i])).ToArray();
+            var guards = Enumerable.Range(0, count).Select(i => new LibrarianCondition("hotpaths", ids[i], json[i])).ToArray();
+            AuditBenchmarks.Measure($"Build-and-validate-{count}", _ =>
+            {
+                var batch = new LibrarianBatch(writes, guards);
+                batch.ValidateConcurrency(false);
+                return batch.Writes.Count;
+            }, 10000);
+            var prepared = new LibrarianBatch(writes, guards);
+            AuditBenchmarks.Measure($"Guarded-batch-same-value-{count}", _ => database.Execute(prepared).GetAwaiter().GetResult() ? 1 : 0, 1000);
+        }
         AuditBenchmarks.Measure("GetItem", i => container.GetItem(ids[i % size]).GetAwaiter().GetResult()!.Length, 100000);
         AuditBenchmarks.Measure("Update-unindexed", i => container.UpdateItemStrict(ids[i % size], json[(i + i / size + 1) % size]).GetAwaiter().GetResult().Length, 100000);
         AuditBenchmarks.Measure("GetAllItems-10000", _ => container.GetAllItems().GetAwaiter().GetResult().Count, 100);

@@ -69,11 +69,12 @@ public sealed partial class LibrarianContainer
 
     internal void PublishBatch(Dictionary<string, LibrarianPreparedWrite> state)
     {
-        if (state.Count == 0) return;
+        bool changed = false;
         foreach ((string id, LibrarianPreparedWrite write) in state)
         {
             if (write.Value is null)
             {
+                changed = true;
                 _items.Remove(id);
                 _versions.Remove(id);
                 foreach (DocumentIndex index in _indexes.Values) index.Remove(id);
@@ -81,8 +82,9 @@ public sealed partial class LibrarianContainer
             }
             else
             {
-                _versions[id] = Guid.NewGuid().ToString();
+                _versions.Remove(id);
                 if (string.Equals(_items.GetValueOrDefault(id), write.Value, StringComparison.Ordinal)) continue;
+                changed = true;
                 _items[id] = write.Value;
                 ApplyIndexKeys(id, write.Keys);
                 var i = 0;
@@ -90,6 +92,6 @@ public sealed partial class LibrarianContainer
                     foreach (AutomaticIndex index in group.Indexes) index.Index.Set(id, write.AutomaticKeys[i++]);
             }
         }
-        _queryScanSnapshot = null;
+        if (changed) _queryScanSnapshot = null;
     }
 }

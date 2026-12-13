@@ -24,6 +24,7 @@ public sealed partial class LibrarianContainer : ILibrarianContainer
 
     // Every access is protected by _mutationGate, including batch publication and query snapshots.
     private readonly Dictionary<string, string> _items;
+    // Issue tokens on versioned reads. Ordinary writes only invalidate previously issued tokens.
     private readonly Dictionary<string, string> _versions = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<Type, object> _queryRoots = new();
 
@@ -58,10 +59,18 @@ public sealed partial class LibrarianContainer : ILibrarianContainer
         _logger.LogDebug("Loaded {count} items for container ({containerName})", _items.Count, containerName);
     }
 
+    internal bool SnapshotPending { get; set; }
+
     private void ThrowIfDisposed()
     {
         if (_disposed.Value)
             throw new ObjectDisposedException(nameof(LibrarianContainer), $"Container '{_containerName}' is disposed.");
+    }
+
+    private void InvalidateSnapshot()
+    {
+        SnapshotPending = true;
+        InvalidateSnapshot();
     }
 
     public async ValueTask<string> AddItem(string id, string item, CancellationToken cancellationToken = default)
@@ -79,8 +88,8 @@ public sealed partial class LibrarianContainer : ILibrarianContainer
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 _items[id] = item;
-                _versions[id] = Guid.NewGuid().ToString();
-                _queryScanSnapshot = null;
+                _versions.Remove(id);
+                InvalidateSnapshot();
                 ApplyIndexKeys(id, keys);
                 UpdateAutomaticIndexes(id, item);
             }
@@ -138,7 +147,7 @@ public sealed partial class LibrarianContainer : ILibrarianContainer
             if (string.Equals(existing, item, StringComparison.Ordinal))
             {
                 // A write invalidates prior versions even when no stored content changes.
-                _versions[id] = Guid.NewGuid().ToString();
+                _versions.Remove(id);
                 return item;
             }
             IndexKey?[] keys = PrepareIndexKeys(item);
@@ -146,8 +155,8 @@ public sealed partial class LibrarianContainer : ILibrarianContainer
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 _items[id] = item;
-                _versions[id] = Guid.NewGuid().ToString();
-                _queryScanSnapshot = null;
+                _versions.Remove(id);
+                InvalidateSnapshot();
                 ApplyIndexKeys(id, keys);
                 UpdateAutomaticIndexes(id, item);
             }
@@ -167,7 +176,7 @@ public sealed partial class LibrarianContainer : ILibrarianContainer
             if (!_items.Remove(id))
                 throw new KeyNotFoundException($"Failed to delete item ({id})");
             _versions.Remove(id);
-            _queryScanSnapshot = null;
+            InvalidateSnapshot();
             foreach (DocumentIndex index in _indexes.Values)
                 index.Remove(id);
             foreach (AutomaticIndex index in _automaticIndexes.Values) index.Index.Remove(id);
@@ -214,7 +223,7 @@ public sealed partial class LibrarianContainer : ILibrarianContainer
             cancellationToken.ThrowIfCancellationRequested();
             _items.Clear();
             _versions.Clear();
-            _queryScanSnapshot = null;
+            InvalidateSnapshot();
             foreach (DocumentIndex index in _indexes.Values)
                 index.Clear();
             foreach (AutomaticIndex index in _automaticIndexes.Values) index.Index.Clear();
@@ -236,7 +245,7 @@ public sealed partial class LibrarianContainer : ILibrarianContainer
         _automaticIndexes.Clear();
         _automaticIndexGroups.Clear();
         _queryRoots.Clear();
-        _queryScanSnapshot = null;
+        InvalidateSnapshot();
         _preparedKeys = Array.Empty<IndexKey?>();
 
         _items.Clear();

@@ -40,7 +40,7 @@ public sealed partial class LibrarianContainer
                 cancellationToken.ThrowIfCancellationRequested();
                 _items[id] = document;
                 _versions[id] = next = Guid.NewGuid().ToString();
-                _queryScanSnapshot = null;
+                InvalidateSnapshot();
                 ApplyIndexKeys(id, keys);
                 UpdateAutomaticIndexes(id, document);
             }
@@ -61,7 +61,7 @@ public sealed partial class LibrarianContainer
             if (!_items.ContainsKey(id) || !_versions.TryGetValue(id, out string? current) || current != version) return false;
             _items.Remove(id);
             _versions.Remove(id);
-            _queryScanSnapshot = null;
+            InvalidateSnapshot();
             foreach (DocumentIndex index in _indexes.Values) index.Remove(id);
             foreach (AutomaticIndex index in _automaticIndexes.Values) index.Index.Remove(id);
         }
