@@ -64,7 +64,7 @@ public static class LibrarianQueryableExtensions
     /// <summary>Counts query results asynchronously.</summary>
     public static ValueTask<int>
         Count<T>(this IQueryable<T> query, CancellationToken cancellationToken) =>
-        query.Execute(QueryTerminals<T>.Count, cancellationToken);
+        ExecuteTerminal(query, QueryTerminals<T>.Count, cancellationToken);
 
     /// <summary>Counts matches asynchronously.</summary>
     public static ValueTask<int> Count<T>(this IQueryable<T> query, Expression<Func<T, bool>> predicate,
@@ -72,12 +72,12 @@ public static class LibrarianQueryableExtensions
 
     /// <summary>Counts query results as a 64-bit integer asynchronously.</summary>
     public static ValueTask<long> LongCount<T>(this IQueryable<T> query,
-        CancellationToken cancellationToken) => query.Execute(QueryTerminals<T>.LongCount, cancellationToken);
+        CancellationToken cancellationToken) => ExecuteTerminal(query, QueryTerminals<T>.LongCount, cancellationToken);
 
     /// <summary>Checks whether the query has any results asynchronously.</summary>
     public static ValueTask<bool>
         Any<T>(this IQueryable<T> query, CancellationToken cancellationToken) =>
-        query.Execute(QueryTerminals<T>.Any, cancellationToken);
+        ExecuteTerminal(query, QueryTerminals<T>.Any, cancellationToken);
 
     /// <summary>Checks whether the predicate matches any results asynchronously.</summary>
     public static ValueTask<bool> Any<T>(this IQueryable<T> query, Expression<Func<T, bool>> predicate,
@@ -90,7 +90,7 @@ public static class LibrarianQueryableExtensions
 
     /// <summary>Returns the first query result asynchronously, throwing if empty.</summary>
     public static ValueTask<T> First<T>(this IQueryable<T> query, CancellationToken cancellationToken) =>
-        query.Execute(QueryTerminals<T>.First, cancellationToken);
+        ExecuteTerminal(query, QueryTerminals<T>.First, cancellationToken);
 
     /// <summary>Returns the first matching result asynchronously, throwing if empty.</summary>
     public static ValueTask<T> First<T>(this IQueryable<T> query, Expression<Func<T, bool>> predicate,
@@ -99,17 +99,17 @@ public static class LibrarianQueryableExtensions
     /// <summary>Returns the first result or its default value asynchronously.</summary>
     public static ValueTask<T?> FirstOrDefault<T>(this IQueryable<T> query,
         CancellationToken cancellationToken) =>
-        query.Execute(QueryTerminals<T>.FirstOrDefault, cancellationToken);
+        ExecuteTerminal(query, QueryTerminals<T>.FirstOrDefault, cancellationToken);
 
     /// <summary>Returns the only result asynchronously, throwing unless exactly one result exists.</summary>
     public static ValueTask<T>
         Single<T>(this IQueryable<T> query, CancellationToken cancellationToken) =>
-        query.Execute(QueryTerminals<T>.Single, cancellationToken);
+        ExecuteTerminal(query, QueryTerminals<T>.Single, cancellationToken);
 
     /// <summary>Returns the only result or its default asynchronously, throwing when multiple results exist.</summary>
     public static ValueTask<T?> SingleOrDefault<T>(this IQueryable<T> query,
         CancellationToken cancellationToken) =>
-        query.Execute(QueryTerminals<T>.SingleOrDefault, cancellationToken);
+        ExecuteTerminal(query, QueryTerminals<T>.SingleOrDefault, cancellationToken);
 
     /// <summary>Executes a supported terminal expression asynchronously, including numeric aggregates.</summary>
     /// <example><code>await query.Execute(q => q.Sum(row => row.Amount), cancellationToken);</code></example>
@@ -122,6 +122,15 @@ public static class LibrarianQueryableExtensions
         QueryTypes.Register<TResult>();
         Expression expression = new QueryExpressionReplacement(operation.Parameters[0], query.Expression).Visit(operation.Body)!;
         return provider.Execute<TResult>(expression, cancellationToken);
+    }
+
+    private static ValueTask<TResult> ExecuteTerminal<T, TResult>(IQueryable<T> query,
+        Expression<Func<IQueryable<T>, TResult>> template, CancellationToken token)
+    {
+        var provider = Provider(query);
+        QueryTypes.Register<TResult>();
+        var call = (MethodCallExpression)template.Body;
+        return provider.Execute<TResult>(Expression.Call(null, call.Method, query.Expression), token);
     }
 
     private static ValueTask<bool> ExecuteAll<T>(IQueryable<T> query, Expression<Func<T, bool>> predicate,

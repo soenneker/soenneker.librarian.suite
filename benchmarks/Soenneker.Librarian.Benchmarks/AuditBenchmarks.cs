@@ -37,6 +37,11 @@ internal static class AuditBenchmarks
         Measure("Indexed-page-Select-fresh", _ => root.Where(row => row.Score >= 50000 && row.Score < 50100).OrderBy(row => row.Score).Take(10).Select(row => row.Score).ToArray().Length, 200);
         Measure("Indexed-page-Select-reused", _ => reusable.ToArray().Length, 200);
         var fallbackOrder = root.Take(10).OrderBy(row => row.Score % 2);
+        var fallback = root.Take(100).Where(row => row.Score % 2 == 0);
+        var bounded = root.Take(100);
+        if (fallback.Count(CancellationToken.None).GetAwaiter().GetResult() != 50) throw new Exception("Fallback count mismatch.");
+        Measure("Async-unindexed-count-100", _ => bounded.Count(CancellationToken.None).GetAwaiter().GetResult(), 300);
+        Measure("Async-fallback-count-100", _ => fallback.Count(CancellationToken.None).GetAwaiter().GetResult(), 300);
         Measure("Fallback-OrderBy-reused", _ => fallbackOrder.ToArray().Length, 200);
         Measure("Unindexed-Take-10", _ => root.Take(10).ToList().Count, 30);
         // Match every document so hash/insertion enumeration order does not change the amount of fallback work.

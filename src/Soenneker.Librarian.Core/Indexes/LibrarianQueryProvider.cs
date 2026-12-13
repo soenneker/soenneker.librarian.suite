@@ -73,6 +73,15 @@ internal sealed class LibrarianQueryProvider<T>(LibrarianContainer container) : 
     private bool TryProjectedPage<TElement>(MethodCallExpression expression, out IEnumerable<TElement>? result)
     {
         result = null;
+        if (ProjectedPlan(expression, out var lambda) is not { } plan || lambda is not Expression<Func<T, TElement>> selector)
+            return false;
+        result = container.QuerySnapshotSync<T>(plan).Select(QueryFunction<T, TElement>.Get(selector));
+        return true;
+    }
+
+    private QueryPlan? ProjectedPlan(Expression expression, out LambdaExpression? selector)
+    {
+        selector = null;
         Expression source = expression;
         var count = 0;
         while (source is MethodCallExpression call && call.Method.DeclaringType == typeof(Queryable)
@@ -84,10 +93,11 @@ internal sealed class LibrarianQueryProvider<T>(LibrarianContainer container) : 
         }
         if (source is not MethodCallExpression projection || projection.Method.DeclaringType != typeof(Queryable)
             || projection.Method.Name != nameof(Queryable.Select)
-            || projection.Arguments[1] is not UnaryExpression { Operand: Expression<Func<T, TElement>> selector }
-            || QueryPlan.GetProperty(selector.Body, selector.Parameters[0]) is null) return false;
+            || projection.Arguments[1] is not UnaryExpression { Operand: LambdaExpression projectionSelector }
+            || projectionSelector.Parameters.Count != 1 || projectionSelector.Parameters[0].Type != typeof(T) ||
+            QueryPlan.GetProperty(projectionSelector.Body, projectionSelector.Parameters[0]) is null) return null;
         var plan = QueryPlan.Create(projection.Arguments[0], this);
-        if (plan is null || plan.ResidualPredicate is not null || plan.Prefix != projection.Arguments[0]) return false;
+        if (plan is null || plan.ResidualPredicate is not null || plan.Prefix != projection.Arguments[0]) return null;
         // Only side-effect-free auto-property projections may move across Skip.
         InlineBuffer<MethodCallExpression> buffer = default;
         Span<MethodCallExpression> paging = count <= 8 ? buffer : new MethodCallExpression[count];
@@ -102,8 +112,8 @@ internal sealed class LibrarianQueryProvider<T>(LibrarianContainer container) : 
             MethodCallExpression page = paging[i];
             plan.ApplyPage(page.Method.Name, (int)((ConstantExpression)page.Arguments[1]).Value!);
         }
-        result = container.QuerySnapshotSync<T>(plan).Select(QueryFunction<T, TElement>.Get(selector));
-        return true;
+        selector = projectionSelector;
+        return plan;
     }
 
     public IQueryable CreateQuery(Expression expression)
@@ -125,8 +135,8 @@ internal sealed class LibrarianQueryProvider<T>(LibrarianContainer container) : 
     {
         ArgumentNullException.ThrowIfNull(expression);
         if (TryElement(expression, out object? element)) return element;
-        expression = NormalizeTerminal(NormalizeProjectedCount(expression));
         if (TryCount(expression, out object? count)) return count;
+        expression = NormalizeTerminal(NormalizeProjectedCount(expression));
         return ExecuteLocal(expression);
     }
 
@@ -134,8 +144,8 @@ internal sealed class LibrarianQueryProvider<T>(LibrarianContainer container) : 
     {
         ArgumentNullException.ThrowIfNull(expression);
         if (TryElement(expression, out object? element)) return (TResult)element!;
-        expression = NormalizeTerminal(NormalizeProjectedCount(expression));
         if (TryCount(expression, out object? count)) return (TResult)count!;
+        expression = NormalizeTerminal(NormalizeProjectedCount(expression));
         if (typeof(TResult) == typeof(IEnumerable<T>))
         {
             var plan = QueryPlan.Create(expression, this);
@@ -156,7 +166,6 @@ internal sealed class LibrarianQueryProvider<T>(LibrarianContainer container) : 
             cancellationToken.ThrowIfCancellationRequested();
             return (TResult)(object?)Element(items, ((MethodCallExpression)expression).Method.Name)!;
         }
-        expression = NormalizeProjectedPaging(NormalizeTerminal(NormalizeProjectedCount(expression)));
         if (CountPlan(expression) is { } countPlan)
         {
             await container.QuerySnapshot<T>(countPlan, cancellationToken).NoSync();
@@ -164,6 +173,7 @@ internal sealed class LibrarianQueryProvider<T>(LibrarianContainer container) : 
             object count = method switch { nameof(Queryable.Any) => countPlan.Count != 0, nameof(Queryable.LongCount) => (long)countPlan.Count, _ => countPlan.Count };
             return (TResult)count;
         }
+        expression = NormalizeProjectedPaging(NormalizeTerminal(NormalizeProjectedCount(expression)));
         var plan = QueryPlan.Create(expression, this);
         if (typeof(TResult) == typeof(IEnumerable<T>) && plan?.Prefix == expression && plan.ResidualPredicate is null)
             return (TResult)await container.QuerySnapshot<T>(plan, cancellationToken).NoSync();
@@ -309,12 +319,17 @@ internal sealed class LibrarianQueryProvider<T>(LibrarianContainer container) : 
     private QueryPlan? CountPlan(Expression expression)
     {
         if (expression is not MethodCallExpression call || call.Method.DeclaringType != typeof(Queryable)
-            || call.Method.Name is not (nameof(Queryable.Count) or nameof(Queryable.Any) or nameof(Queryable.LongCount))
-            || call.Method.GetGenericArguments()[0] != typeof(T)) return null;
+            || call.Method.Name is not (nameof(Queryable.Count) or nameof(Queryable.Any) or nameof(Queryable.LongCount))) return null;
         Expression source = call.Arguments[0];
-        QueryPlan? plan = call.Arguments.Count == 2 && call.Arguments[1] is UnaryExpression { Operand: LambdaExpression predicate }
-            ? QueryPlan.CreatePredicate(source, predicate, this) : QueryPlan.Create(source, this);
-        if (plan is null || plan.ResidualPredicate is not null || plan.Prefix != source) return null;
+        // Count the indexed page directly, without rebuilding the expression tree for the source type.
+        QueryPlan? plan = call.Arguments.Count == 1 ? ProjectedPlan(source, out _) : null;
+        if (plan is null)
+        {
+            if (call.Method.GetGenericArguments()[0] != typeof(T)) return null;
+            plan = call.Arguments.Count == 2 && call.Arguments[1] is UnaryExpression { Operand: LambdaExpression predicate }
+                ? QueryPlan.CreatePredicate(source, predicate, this) : QueryPlan.Create(source, this);
+            if (plan is null || plan.ResidualPredicate is not null || plan.Prefix != source) return null;
+        }
         plan.CountOnly = true;
         if (call.Method.Name == nameof(Queryable.Any)) plan.Take = Math.Min(plan.Take, 1);
         return plan;

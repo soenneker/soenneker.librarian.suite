@@ -26,6 +26,28 @@ public class QueryPerformanceRegressionTests
     }
 
     [Test]
+    public async Task Reused_filters_preserve_closures_and_index_arguments_under_concurrency(CancellationToken ct)
+    {
+        await using var fixture = new BatchFixture("memory");
+        var container = await fixture.Database.GetContainer("rows", ct);
+        for (int i = 0; i < 16; i++) await container.AddItem(i.ToString(), "{\"score\":" + i + "}", ct);
+        int divisor = 2;
+        var root = container.BuildQueryable<ConformanceRow>().Take(16);
+        var filter = root.Where(row => row.Score % divisor == 0);
+        var indexed = root.Where((row, index) => index % divisor == 0).Select((row, index) => index + divisor);
+        await Task.WhenAll(Enumerable.Range(0, 32).Select(_ => Task.Run(async () =>
+        {
+            if (filter.Count() != 8 || await filter.Count(ct) != 8 || filter.ToArray().Length != 8 ||
+                !(await indexed.ToArray(ct)).SequenceEqual(Enumerable.Range(2, 8)))
+                throw new Exception("Concurrent filter returned incorrect results.");
+        }, ct)));
+        divisor = 4;
+        if (filter.ToArray().Length != 4 || await filter.Count(ct) != 4 ||
+            !(await indexed.ToArray(ct)).SequenceEqual(Enumerable.Range(4, 4)))
+            throw new Exception("The optimized delegate froze captured values.");
+    }
+
+    [Test]
     public async Task Typed_parameters_bind_values_without_capturing_local_fields(CancellationToken cancellationToken)
     {
         await using var database = new MemoryLibrarianDatabase(NullLogger<MemoryLibrarianDatabase>.Instance);
@@ -54,7 +76,9 @@ public class QueryPerformanceRegressionTests
         var projected = query.Select(row => row.Score);
         for (int i = 0; i < 9; i++) projected = projected.Skip(1);
         minimum = 1;
-        if (await projected.Take(1).Count(ct) != 1 || await projected.Count(ct) != 2)
+        if (await projected.Take(1).Count(ct) != 1 || await projected.Count(ct) != 2 ||
+            await projected.LongCount(ct) != 2L || !await projected.Any(ct) || projected.Skip(2).Any() ||
+            projected.LongCount() != 2L || projected.Count(score => score == 11) != 1)
             throw new Exception("Deep paging or a captured filter was lost.");
         minimum = 20;
         if (await query.FirstOrDefault(ct) is not null || await query.SingleOrDefault(ct) is not null)

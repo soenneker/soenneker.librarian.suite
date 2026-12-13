@@ -11,7 +11,7 @@ namespace Soenneker.Librarian.Core.Indexes;
 // Explicit Enumerable dispatch avoids EnumerableQuery's runtime generic rebinding.
 internal sealed class LocalQueryExecutor(Func<Expression, IEnumerable<object?>?> source)
 {
-    private static readonly ConditionalWeakTable<LambdaExpression, Func<object?, int, object?>> Functions = new();
+    private static readonly ConditionalWeakTable<LambdaExpression, ReusableQueryFunction<Func<object?, int, object?>>> Functions = new();
 
     internal object? Execute(Expression expression)
     {
@@ -36,11 +36,10 @@ internal sealed class LocalQueryExecutor(Func<Expression, IEnumerable<object?>?>
         string name = call.Method.Name;
         LambdaExpression? lambda = call.Arguments.Count > 1 && call.Arguments[1] is UnaryExpression { Operand: LambdaExpression quoted } ? quoted : null;
         Func<object?, int, object?>? function = lambda is null ? null : Function(lambda);
-        Func<object?, bool> predicate = value => (bool)function!(value, 0)!;
         switch (name)
         {
-            case nameof(Queryable.Where): return input.Where((value, index) => (bool)function!(value, index)!);
-            case nameof(Queryable.Select): return input.Select((value, index) => function!(value, index));
+            case nameof(Queryable.Where): return input.Where(IndexedPredicate(function!));
+            case nameof(Queryable.Select): return input.Select(function!);
             case nameof(Queryable.Skip): return input.Skip((int)Value(call.Arguments[1])!);
             case nameof(Queryable.Take): return input.Take((int)Value(call.Arguments[1])!);
             case nameof(Queryable.Reverse): return input.Reverse();
@@ -60,7 +59,7 @@ internal sealed class LocalQueryExecutor(Func<Expression, IEnumerable<object?>?>
             case nameof(Queryable.ThenByDescending):
                 if (call.Arguments.Count != 2) throw Unsupported(name);
                 Comparer<object?> comparer = Comparer<object?>.Create(QueryTypes.Get(lambda!.ReturnType).Compare);
-                Func<object?, object?> key = value => function!(value, 0);
+                Func<object?, object?> key = Selector(function!);
                 return name switch
                 {
                     nameof(Queryable.OrderBy) => input.OrderBy(key, comparer),
@@ -68,10 +67,10 @@ internal sealed class LocalQueryExecutor(Func<Expression, IEnumerable<object?>?>
                     nameof(Queryable.ThenBy) => ((IOrderedEnumerable<object?>)input).ThenBy(key, comparer),
                     _ => ((IOrderedEnumerable<object?>)input).ThenByDescending(key, comparer)
                 };
-            case nameof(Queryable.Count): return function is null ? input.Count() : input.Count(predicate);
-            case nameof(Queryable.LongCount): return function is null ? input.LongCount() : input.LongCount(predicate);
-            case nameof(Queryable.Any): return function is null ? input.Any() : input.Any(predicate);
-            case nameof(Queryable.All): return input.All(predicate);
+            case nameof(Queryable.Count): return function is null ? input.Count() : input.Count(Predicate(function));
+            case nameof(Queryable.LongCount): return function is null ? input.LongCount() : input.LongCount(Predicate(function));
+            case nameof(Queryable.Any): return function is null ? input.Any() : input.Any(Predicate(function));
+            case nameof(Queryable.All): return input.All(Predicate(function!));
             case nameof(Queryable.Contains):
                 if (call.Arguments.Count != 2) throw Unsupported(name);
                 object? match = Value(call.Arguments[1]);
@@ -91,7 +90,7 @@ internal sealed class LocalQueryExecutor(Func<Expression, IEnumerable<object?>?>
             case nameof(Queryable.FirstOrDefault):
             case nameof(Queryable.SingleOrDefault):
             case nameof(Queryable.LastOrDefault):
-                if (function is not null) input = input.Where(predicate);
+                if (function is not null) input = input.Where(Predicate(function));
                 object? fallback = call.Arguments.Count > (function is null ? 1 : 2)
                     ? Value(call.Arguments[^1]) : QueryTypes.Get(call.Type).Default;
                 return name switch
@@ -108,11 +107,21 @@ internal sealed class LocalQueryExecutor(Func<Expression, IEnumerable<object?>?>
             case nameof(Queryable.Min):
             case nameof(Queryable.Max):
                 if (call.Arguments.Count > 1 && function is null) throw Unsupported(name);
-                if (function is not null) input = input.Select(value => function(value, 0));
+                if (function is not null) input = input.Select(Selector(function));
                 return Aggregate(input, name, lambda?.ReturnType ?? call.Arguments[0].Type.GetGenericArguments()[0]);
             default: throw Unsupported(name);
         }
     }
+
+    // Build adapters only for the operator that needs them. Non-lambda nodes avoid closures.
+    private static Func<object?, bool> Predicate(Func<object?, int, object?> function) =>
+        value => (bool)function(value, 0)!;
+
+    private static Func<object?, int, bool> IndexedPredicate(Func<object?, int, object?> function) =>
+        (value, index) => (bool)function(value, index)!;
+
+    private static Func<object?, object?> Selector(Func<object?, int, object?> function) =>
+        value => function(value, 0);
 
     private static object? Aggregate(IEnumerable<object?> input, string name, Type valueType)
     {
@@ -166,16 +175,21 @@ internal sealed class LocalQueryExecutor(Func<Expression, IEnumerable<object?>?>
     }
 
     private static Func<object?, int, object?> Function(LambdaExpression lambda) =>
-        GeneratedQueryFunctions.TryGet(lambda, out var function) ? function : Functions.GetValue(lambda, static expression => Compile(expression));
+        GeneratedQueryFunctions.TryGet(lambda, out var function) ? function : Functions.GetValue(lambda, static expression => Compile(expression)).Get();
 
-    private static Func<object?, int, object?> Compile(LambdaExpression lambda)
+    private static ReusableQueryFunction<Func<object?, int, object?>> Compile(LambdaExpression lambda)
     {
         if (lambda.Parameters.Count is < 1 or > 2) throw Unsupported("lambda");
         ParameterExpression value = Expression.Parameter(typeof(object));
         ParameterExpression index = Expression.Parameter(typeof(int));
         Expression body = new LocalExpressionReplacement(lambda.Parameters[0], Expression.Convert(value, lambda.Parameters[0].Type)).Visit(lambda.Body)!;
         if (lambda.Parameters.Count == 2) body = new LocalExpressionReplacement(lambda.Parameters[1], index).Visit(body)!;
-        return Expression.Lambda<Func<object?, int, object?>>(Expression.Convert(QueryExpression.Prepare(body), typeof(object)), value, index).Compile(preferInterpretation: true);
+        body = QueryExpression.Prepare(body);
+        // The untyped dispatcher only reads predicate results. Reuse boxed booleans.
+        Expression result = body.Type == typeof(bool)
+            ? Expression.Condition(body, Expression.Constant(true, typeof(object)), Expression.Constant(false, typeof(object)))
+            : Expression.Convert(body, typeof(object));
+        return new ReusableQueryFunction<Func<object?, int, object?>>(Expression.Lambda<Func<object?, int, object?>>(result, value, index));
     }
 
     private static object? Value(Expression expression) => expression is ConstantExpression constant ? constant.Value : Expression.Lambda<Func<object?>>(Expression.Convert(expression, typeof(object))).Compile(preferInterpretation: true)();
