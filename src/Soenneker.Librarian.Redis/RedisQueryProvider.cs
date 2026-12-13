@@ -3,6 +3,8 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Linq.Expressions;
+using System.Text.Json.Serialization.Metadata;
+using Soenneker.Utils.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Soenneker.Extensions.ValueTask;
@@ -14,6 +16,8 @@ namespace Soenneker.Librarian.Redis;
 
 public sealed class RedisQueryProvider<T>(RedisLibrarianContainer container) : ILibrarianAsyncQueryProvider
 {
+    bool ILibrarianAsyncQueryProvider.ReturnsOwnedCollections => true;
+
     public IQueryable CreateQuery(Expression expression)
     {
         return QueryTypes.CreateQuery(this, expression);
@@ -40,11 +44,29 @@ public sealed class RedisQueryProvider<T>(RedisLibrarianContainer container) : I
         RedisResult[] documents = (RedisResult[]?)result ?? [];
         Type elementType = plan.Projection?.ResultType ?? typeof(T);
         QueryType resultType = QueryTypes.Get(elementType);
-        IList items = resultType.CreateList();
-        foreach (RedisResult document in documents)
+        IList items;
+        if (plan.Projection is null)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            items.Add(plan.Projection is null ? LibrarianJson.Deserialize<T>(document.ToString()) : plan.Projection.FromDocument(document.ToString()));
+            var rows = new List<T>(documents.Length);
+            if (documents.Length != 0)
+            {
+                var contract = (JsonTypeInfo<T>)LibrarianJson.Contract(typeof(T));
+                foreach (RedisResult document in documents)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    rows.Add(JsonUtil.Deserialize(((byte[]?)document).AsSpan(), contract)!);
+                }
+            }
+            items = rows;
+        }
+        else
+        {
+            items = resultType.CreateList();
+            foreach (RedisResult document in documents)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                items.Add(plan.Projection.FromUtf8((byte[]?)document));
+            }
         }
         if (plan.Terminal is null) return (TResult)items;
         if (plan.Terminal is nameof(Queryable.Single) or nameof(Queryable.SingleOrDefault) && items.Count > 1)

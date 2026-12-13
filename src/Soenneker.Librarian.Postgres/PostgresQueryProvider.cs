@@ -14,6 +14,8 @@ namespace Soenneker.Librarian.Postgres;
 
 public sealed class PostgresQueryProvider<T>(PostgresLibrarianContainer container) : ILibrarianAsyncQueryProvider
 {
+    bool ILibrarianAsyncQueryProvider.ReturnsOwnedCollections => true;
+
     public IQueryable CreateQuery(Expression expression)
     {
         return QueryTypes.CreateQuery(this, expression);
@@ -56,7 +58,7 @@ public sealed class PostgresQueryProvider<T>(PostgresLibrarianContainer containe
 
         Type elementType = plan.Projection?.ResultType ?? typeof(T);
         QueryType resultType = QueryTypes.Get(elementType);
-        IList items = resultType.CreateList();
+        IList items = plan.Projection is null ? new List<T>(((List<string>)result!).Count) : resultType.CreateList();
         if (plan.Projection is not null)
             foreach (string?[] row in (List<string?[]>)result!) { cancellationToken.ThrowIfCancellationRequested(); items.Add(plan.Projection.Materialize(row)); }
         else

@@ -116,6 +116,8 @@ internal sealed class LibrarianQueryProvider<T>(LibrarianContainer container) : 
         return plan;
     }
 
+    bool ILibrarianAsyncQueryProvider.ReturnsOwnedCollections => true;
+
     public IQueryable CreateQuery(Expression expression)
     {
         return QueryTypes.CreateQuery(this, expression);

@@ -15,6 +15,36 @@ namespace Soenneker.Librarian.Suite.Tests;
 public class RedisSnapshotTests
 {
     [Test]
+    public async Task Equality_pages_recheck_versions_and_preserve_id_order_across_windows(CancellationToken ct)
+    {
+        await using var fixture = new RedisPersistenceFixture();
+        var writer = await fixture.Database.GetContainer("items", ct);
+        await fixture.Database.Execute(new LibrarianBatch(Enumerable.Range(0, 150).Reverse().Select(i =>
+            new LibrarianWrite("items", $"row:{i:D3}!", $"{{\"name\":\"é!\",\"amount\":{i}}}"))), ct);
+        IDatabase wrapped = DispatchProxy.Create<IDatabase, ReadProxy>();
+        var proxy = (ReadProxy)wrapped;
+        proxy.Inner = await fixture.GetStore();
+        await using var database = new RedisLibrarianDatabase(fixture.Key, _ => ValueTask.FromResult(wrapped));
+        var root = (await database.GetContainer("items", ct)).BuildQueryable<RedisRow>();
+        var query = root.Where(row => row.Name == "é!");
+        if (await query.Count(ct) != 150 || await root.Where(row => row.Amount >= 100).Skip(2).Take(7).LongCount(ct) != 7)
+            throw new Exception("Cold index count or range paging was incorrect.");
+
+        int snapshots = 0;
+        proxy.AfterSnapshot = async () =>
+        {
+            if (++snapshots == 1) await writer.UpdateItemStrict("row:000!", "{\"name\":\"other\",\"amount\":0}", ct);
+        };
+        var page = await query.Skip(2).Take(140).ToList(ct);
+        if (snapshots != 2 || !page.Select(row => (int)row.Amount).SequenceEqual(Enumerable.Range(3, 140)))
+            throw new Exception("Equality page mixed versions or lost ID order.");
+        page.Clear();
+        var names = await query.Skip(148).Take(5).Select(row => row.Name).ToList(ct);
+        if (names.Count != 1 || names[0] != "é!" || await query.Skip(149).Any(ct))
+            throw new Exception("Projection or page boundary was incorrect.");
+    }
+
+    [Test]
     public async Task Conditional_transactions_reject_competing_script_writes(CancellationToken cancellationToken)
     {
         await using var fixture = new RedisPersistenceFixture();

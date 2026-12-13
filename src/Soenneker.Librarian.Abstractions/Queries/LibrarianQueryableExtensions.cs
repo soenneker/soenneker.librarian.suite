@@ -27,8 +27,10 @@ public static class LibrarianQueryableExtensions
     public static async ValueTask<List<T>> ToList<T>(this IQueryable<T> query,
         CancellationToken cancellationToken)
     {
-        IEnumerable<T> source = await Provider(query).Execute<IEnumerable<T>>(query.Expression, cancellationToken)
-                                                     .NoSync();
+        var provider = Provider(query);
+        IEnumerable<T> source = await provider.Execute<IEnumerable<T>>(query.Expression, cancellationToken).NoSync();
+        cancellationToken.ThrowIfCancellationRequested();
+        if (source is List<T> list && provider.ReturnsOwnedCollections) return list;
         var results = new List<T>(source.TryGetNonEnumeratedCount(out int count) ? count : 0);
         foreach (T item in source)
         {
@@ -44,8 +46,10 @@ public static class LibrarianQueryableExtensions
     public static async ValueTask<T[]> ToArray<T>(this IQueryable<T> query,
         CancellationToken cancellationToken)
     {
-        IEnumerable<T> source = await Provider(query).Execute<IEnumerable<T>>(query.Expression, cancellationToken).NoSync();
+        var provider = Provider(query);
+        IEnumerable<T> source = await provider.Execute<IEnumerable<T>>(query.Expression, cancellationToken).NoSync();
         cancellationToken.ThrowIfCancellationRequested();
+        if (source is T[] array && array.GetType() == typeof(T[]) && provider.ReturnsOwnedCollections) return array;
         T[] result = (source is ICollection<T> || !cancellationToken.CanBeCanceled
             ? source : WithCancellation(source, cancellationToken)).ToArray();
         cancellationToken.ThrowIfCancellationRequested();

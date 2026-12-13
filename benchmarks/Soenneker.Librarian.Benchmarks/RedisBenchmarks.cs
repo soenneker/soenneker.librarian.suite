@@ -35,6 +35,10 @@ internal static class RedisBenchmarks
             Console.WriteLine("Operation,MedianMicroseconds,ProcessBytesPerOperation,CommandsPerOperation");
             await Measure("Redis-equality-count", _ => root.Count(row => row.Score == 50, CancellationToken.None), connection);
             await Measure("Redis-equality-page-10", async _ => (await root.Where(row => row.Group == "same").Take(10).ToArray(default)).Length, connection);
+            var page = root.Where(row => row.Group == "same").Take(100);
+            var projection = page.Select(row => row.Score);
+            await Measure("Redis-list-100", async _ => (await page.ToList(default)).Count, connection);
+            await Measure("Redis-projected-list-100", async _ => (await projection.ToList(default)).Count, connection);
             await Measure("Redis-update-unchanged-index-values", async i => (await container.UpdateItemStrict("50", json[i % 2])).Length, connection);
             if (await root.Count(row => row.Score == 50, CancellationToken.None) != 1 || await root.Count(row => row.Group == "same", CancellationToken.None) != 100)
                 throw new Exception("Redis benchmark indexes changed.");

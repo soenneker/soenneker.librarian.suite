@@ -76,10 +76,21 @@ public sealed class RedisProjection
     public object? FromDocument(string document)
     {
         using JsonDocument json = JsonDocument.Parse(document);
+        return FromRoot(json.RootElement);
+    }
+
+    internal object? FromUtf8(ReadOnlyMemory<byte> document)
+    {
+        using JsonDocument json = JsonDocument.Parse(document);
+        return FromRoot(json.RootElement);
+    }
+
+    private object? FromRoot(JsonElement root)
+    {
         string?[]? fields = Scalar ? null : new string?[Columns.Count];
         for (var i = 0; i < Columns.Count; i++)
         {
-            JsonElement value = json.RootElement;
+            JsonElement value = root;
             var found = true;
             ReadOnlySpan<char> path = Columns[i].Path.AsSpan();
             foreach (Range segment in path.Split('.'))

@@ -22,6 +22,7 @@ public class ReadProxy : DispatchProxy
             if (script.Contains("local function prepare(", StringComparison.Ordinal))
                 return After((Task<RedisResult>)result!, AfterBatchPrepare);
             if (script.Contains("local temporary = {}", StringComparison.Ordinal) ||
+                script.Contains("local ids = redis.call('ZRANGEBYLEX', KEYS[3]", StringComparison.Ordinal) ||
                 script.Contains("local items = redis.call(ARGV[1]", StringComparison.Ordinal))
                 return After((Task<RedisResult>)result!, AfterSnapshot);
             if (script.Contains("for j = 3, #ARGV do", StringComparison.Ordinal))

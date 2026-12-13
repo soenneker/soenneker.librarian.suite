@@ -377,6 +377,10 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
     internal async ValueTask<RedisResult> ExecuteQuery(RedisQueryPlan plan, CancellationToken cancellationToken = default)
     {
         IDatabase store = await Store(cancellationToken).NoSync();
+        if (plan.Order is null && plan.Filter is { Operation: "term" } term &&
+            (plan.CountOnly || IsEquality(term)))
+            return await ExecuteTerm(store, plan, term, cancellationToken).NoSync();
+
         await EnsureQueryIndexes(store, plan, cancellationToken).NoSync();
         if (!plan.CountOnly && plan.Order is not null && (long)plan.Skip + plan.Take <= 16)
         {
@@ -411,8 +415,8 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
                     : order.OrderBy(i => sortValues[i].ToString(), StringComparer.Ordinal))
                     .Skip(plan.Skip).Take(plan.Take).Select(i => ids[i]).ToArray();
             }
-            RedisValue[]? documents = await ReadFields(store, version, ids, ["json"], cancellationToken).NoSync();
-            if (documents is not null) return RedisResult.Create(documents);
+            RedisResult? documents = await ReadQueryDocuments(store, version, ids, cancellationToken).NoSync();
+            if (documents is not null) return documents;
             await RetryIndexConflict(attempt, cancellationToken).NoSync();
         }
     }
@@ -420,8 +424,7 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
     private bool TryDirectSet(RedisQueryFilter filter, out RedisKey key)
     {
         if (filter.Operation == "all") { key = Ids; return true; }
-        if (filter.Operation == "term" && filter.Minimum[0] == '[' && filter.Maximum.Length == filter.Minimum.Length + 1
-            && filter.Maximum[^1] == '~' && filter.Maximum.AsSpan(0, filter.Minimum.Length).SequenceEqual(filter.Minimum))
+        if (IsEquality(filter))
         {
             key = Bucket(filter.Path!, filter.Minimum[1..^1]);
             return true;
