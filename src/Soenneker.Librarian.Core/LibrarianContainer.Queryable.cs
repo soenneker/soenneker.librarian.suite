@@ -151,6 +151,7 @@ public sealed partial class LibrarianContainer
             _automaticIndexGroups.Add(typeof(T), group);
         }
         automatic = CreateAutomaticIndex<T>(property);
+        automatic.Index.ReserveDocuments(_items.Count);
         foreach ((string id, string json) in _items)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -216,6 +217,7 @@ public sealed partial class LibrarianContainer
             group = new AutomaticIndexGroup(static json => LibrarianJson.Deserialize<T>(json));
             _automaticIndexGroups.Add(typeof(T), group);
         }
+        foreach (var entry in pending) entry.Index.Index.ReserveDocuments(_items.Count);
         // All indexes needed by this cold plan share a single document-deserialization pass.
         foreach ((string id, string json) in _items)
         {

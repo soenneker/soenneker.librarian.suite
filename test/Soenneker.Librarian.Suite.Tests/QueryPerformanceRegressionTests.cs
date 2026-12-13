@@ -64,6 +64,26 @@ public class QueryPerformanceRegressionTests
     }
 
     [Test]
+    public async Task Equal_text_keys_remain_independent_when_rows_change(CancellationToken ct)
+    {
+        await using var fixture = new BatchFixture("memory");
+        var rows = await fixture.Database.GetContainer("rows", ct);
+        for (int i = 0; i < 100; i++)
+            await rows.AddItem($"id{i}", "{\"name\":\"same\"}", ct);
+        await rows.EnsureIndex("name", ct);
+        var root = rows.BuildQueryable<ConformanceRow>();
+        if (root.Count(row => row.Name == "same") != 100) throw new Exception("Missing duplicate keys.");
+        for (int i = 0; i < 50; i++)
+        {
+            await rows.DeleteItem($"ID{i}", ct);
+            await rows.UpdateItemStrict($"ID{i + 50}", "{\"name\":\"Same\"}", ct);
+        }
+        if (root.Any(row => row.Name == "same") || root.Count(row => row.Name == "Same") != 50 ||
+            await rows.CountByIndex("name", "same", ct) != 0 || await rows.CountByIndex("name", "Same", ct) != 50)
+            throw new Exception("Deleting or moving repeated keys corrupted index counts.");
+    }
+
+    [Test]
     public void Scalar_materializers_preserve_missing_defaults_and_nulls()
     {
         var redisProvider = new RedisQueryProvider<ConformanceRow>(null!);

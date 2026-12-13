@@ -12,7 +12,10 @@ internal static class AuditBenchmarks
         // Single cold samples are explicitly labeled; they are not medians or warm read comparisons.
         Cold("First-scan-snapshot-single-sample", () => root.Take(10).ToList().Count);
         string payload = new string('x', 128);
+        long beforeIndex = GC.GetTotalMemory(forceFullCollection: true);
         Cold("First-Payload-index-single-sample", () => root.Count(row => row.Payload == payload));
+        long retained = GC.GetTotalMemory(forceFullCollection: true) - beforeIndex;
+        Console.WriteLine($"# Payload index retained heap delta (single sample): {retained} bytes");
         Row[] expected = root.ToArray();
         if (!reusable.SequenceEqual(Enumerable.Range(50000, 10))
             || !root.Take(10).Select(row => row.Id).SequenceEqual(expected.Take(10).Select(row => row.Id))

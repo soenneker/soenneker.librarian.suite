@@ -25,6 +25,8 @@ internal sealed class DocumentIndex
                 throw new ArgumentException("Index paths must contain nonempty JSON property names.", nameof(fieldPath));
     }
 
+    internal void ReserveDocuments(int count) => _nodes.EnsureCapacity(count);
+
     internal IndexKey? Extract(JsonElement root)
     {
         JsonElement current = root;
@@ -38,24 +40,20 @@ internal sealed class DocumentIndex
 
     internal void Set(string id, IndexKey? key)
     {
-        _nodes.TryGetValue(id, out DocumentIndexNode? node);
-        if (node is not null)
-        {
-            if (key == node.Key)
-                return;
-            Detach(node);
-            if (key is null)
-                _nodes.Remove(id);
-        }
         if (key is not { } actual)
-            return;
-        if (node is null)
         {
-            node = new DocumentIndexNode(actual, id, NextPriority());
-            _nodes.Add(id, node);
+            Remove(id);
+            return;
         }
+        ref DocumentIndexNode? slot = ref CollectionsMarshal.GetValueRefOrAddDefault(_nodes, id, out _);
+        DocumentIndexNode node;
+        if (slot is null)
+            slot = node = new DocumentIndexNode(actual, id, NextPriority());
         else
         {
+            node = slot;
+            if (node.Key == actual) return;
+            Detach(node);
             node.Key = actual;
             node.Left = node.Right = node.Previous = node.Next = null;
             node.Size = 1;
@@ -79,9 +77,8 @@ internal sealed class DocumentIndex
 
     private void Detach(DocumentIndexNode node)
     {
-        int count = _counts[node.Key];
-        if (count == 1) _counts.Remove(node.Key);
-        else _counts[node.Key] = count - 1;
+        ref int count = ref CollectionsMarshal.GetValueRefOrNullRef(_counts, node.Key);
+        if (--count == 0) _counts.Remove(node.Key);
         if (node.Previous is not null) node.Previous.Next = node.Next;
         if (node.Next is not null) node.Next.Previous = node.Previous;
         _root = Delete(_root!, node);
@@ -194,7 +191,14 @@ internal sealed class DocumentIndex
         ref DocumentIndexNode? previous, ref DocumentIndexNode? successor)
     {
         if (root is null) return node;
-        if (Compare(node, root) < 0)
+        int comparison = node.Key.CompareTo(root.Key);
+        if (comparison == 0)
+        {
+            // Reuse equal strings within this index, without a process-wide intern pool.
+            if (!ReferenceEquals(node.Key.Text, root.Key.Text)) node.Key = root.Key;
+            comparison = StringComparer.OrdinalIgnoreCase.Compare(node.Id, root.Id);
+        }
+        if (comparison < 0)
         {
             successor = root;
             root.Left = Insert(root.Left, node, ref previous, ref successor);
