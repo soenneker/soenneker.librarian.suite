@@ -95,27 +95,116 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
         return committed;
     }
 
+    // The cached schema is only a proposal. Check it and the live index fields in
+    // the same script as the write. A changed index needs the regular delta commit.
     private const string MutationSnapshotScript = """
-        return { redis.call('GET', KEYS[1]), redis.call('SMEMBERS', KEYS[2]), redis.call('HGET', KEYS[3], 'json') }
+        local mode, doc = ARGV[1], KEYS[3]
+        local exists = redis.call('HEXISTS', doc, 'json') == 1
+        if ARGV[7] and ARGV[7] ~= '' and (not exists or redis.call('HGET', doc, 'revision') ~= ARGV[7]) then return 0 end
+        if (mode == 'add' and exists) or (mode == 'update' and not exists) then return 0 end
+        if mode == 'delete' and not exists then return 1 end
+        local paths = redis.call('SMEMBERS', KEYS[2])
+        local direct = #paths == 0 and #ARGV >= 7
+        if not direct and mode == 'update' and #ARGV == 7 + 3 * #paths then
+            direct = true
+            for i, path in ipairs(paths) do
+                local p = 8 + 3 * (i-1)
+                if path ~= ARGV[p] or (redis.call('HGET', doc, ARGV[p+1]) or '') ~= ARGV[p+2] then
+                    direct = false
+                    break
+                end
+            end
+        end
+        if direct then
+            if ARGV[6] == '' then redis.call('INCR', KEYS[1])
+            else redis.call('SET', KEYS[1], ARGV[6]) end
+            if mode == 'delete' then
+                redis.call('DEL', doc)
+                redis.call('SREM', KEYS[4], ARGV[2])
+            else
+                local added = redis.call('HSET', doc, 'json', ARGV[4], 'revision', ARGV[5])
+                if added > 0 and redis.call('HSETNX', doc, 'id', ARGV[3]) == 1 then
+                    redis.call('SADD', KEYS[4], ARGV[2])
+                end
+            end
+            return 1
+        end
+        local version = redis.call('GET', KEYS[1])
+        if #paths == 0 or #paths > 128 then return {version, paths} end
+        local fields = {}
+        for i, path in ipairs(paths) do
+            if string.find(path, '[^A-Za-z0-9._%-]') then return {version, paths} end
+            fields[i] = 'index:' .. path
+        end
+        fields[#paths+1] = 'id'
+        local row = redis.call('HMGET', doc, unpack(fields))
+        row[#paths+1] = row[#paths+1] and 1 or 0
+        return {version, paths, {row}}
         """;
 
-    private async ValueTask<bool> Mutate(string mode, string id, string? document, CancellationToken token)
+    private RedisValue[] MutationArguments(string mode, string normalized, string id, string? document, string? expected, string? next)
+    {
+        // Indexed inserts need a delta commit. Avoid uploading the document twice.
+        if (mode == "add" && _lastBatchSchema is { Length: > 0 }) return [mode];
+        RedisBatchIndex[]? schema = mode == "update" ? _lastBatchSchema : null;
+        var args = new RedisValue[7 + 3 * (schema?.Length ?? 0)];
+        args[0] = mode;
+        args[1] = normalized;
+        args[2] = id;
+        args[3] = document ?? "";
+        args[4] = document is null ? "" : next ?? Guid.NewGuid().ToString();
+        args[6] = expected ?? "";
+        args[5] = _database.UseCompactStorage ? Guid.NewGuid().ToString("N") : "";
+        if (schema is not { Length: > 0 }) return args;
+        try
+        {
+            using JsonDocument json = JsonDocument.Parse(document!);
+            int i = 7;
+            foreach (RedisBatchIndex index in schema)
+            {
+                args[i++] = index.Path;
+                args[i++] = index.Field;
+                args[i++] = RedisIndexValue.Read(json.RootElement, index.Path) ?? "";
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or ArgumentException)
+        {
+            // Check existence before rejecting invalid indexed values for a missing row.
+            return args[..7];
+        }
+        return args;
+    }
+
+    private async ValueTask<bool> Mutate(string mode, string id, string? document, CancellationToken token,
+        string? expected = null, string? next = null)
     {
         string normalized = Id(id);
         if (mode != "delete") ArgumentNullException.ThrowIfNull(document);
         IDatabase store = await Store(token).NoSync();
-        RedisKey[] keys = [Version, Schema, Document(normalized)];
-        Abstractions.Transactions.LibrarianWrite[] writes = [new("unused", id, document)];
+        if (mode == "add" && _lastBatchSchema is { Length: > 0 } schema &&
+            PrepareIndexedInsert(schema, id, normalized, document!) is { } insert)
+        {
+            token.ThrowIfCancellationRequested();
+            long result = (long)await insert.Execute(store).NoSync();
+            if (result == 1) return true;
+            if (result == -1) return false;
+            // Changed schema or partial hash. Reconcile against a fresh snapshot.
+        }
+        RedisKey[] keys = [Version, Schema, Document(normalized), Ids];
+        RedisValue[] args = MutationArguments(mode, normalized, id, document, expected, next);
         while (true)
         {
             token.ThrowIfCancellationRequested();
-            var snapshot = (RedisResult[])(await store.ScriptEvaluateAsync(MutationSnapshotScript, keys).WaitAsync(token).NoSync())!;
-            string? existing = snapshot[2].IsNull ? null : (string?)snapshot[2];
-            if ((mode == "add" && existing is not null) || (mode == "update" && existing is null)) return false;
-            if (mode == "delete" && existing is null) return true;
+            // The script may commit. Always observe its outcome after submission.
+            RedisResult result = await store.ScriptEvaluateAsync(MutationSnapshotScript, keys, args).NoSync();
+            if (result.Resp2Type == ResultType.Integer) return (int)result == 1;
+            var snapshot = (RedisResult[])result!;
+            var paths = (string[])snapshot[1]!;
+            RememberSchema(paths);
             var commands = new RedisBatchCommands(_database.UseCompactStorage);
             commands.Version(Version, (RedisValue)snapshot[0], changed: true);
-            await PrepareWrites(store, writes, (string[])snapshot[1]!, commands, token).NoSync();
+            await PrepareWrites(store, [new Abstractions.Transactions.LibrarianWrite("unused", id, document)], paths,
+                commands, token, args.Length == 1 ? null : (string?)args[4], snapshot.Length == 3 ? (RedisResult[])snapshot[2]! : null).NoSync();
             token.ThrowIfCancellationRequested();
             if ((long)await commands.Execute(store).NoSync() == 1) return true;
         }

@@ -40,8 +40,20 @@ internal static class RedisBenchmarks
             await Measure("Redis-list-100", async _ => (await page.ToList(default)).Count, connection);
             await Measure("Redis-projected-list-100", async _ => (await projection.ToList(default)).Count, connection);
             await Measure("Redis-update-unchanged-index-values", async i => (await container.UpdateItemStrict("50", json[i % 2])).Length, connection);
+            var current = (await container.GetItemWithVersion("50"))!;
+            await Measure("Redis-conditional-update-unchanged-index-values", async i =>
+            {
+                current = await container.UpdateItemIfVersion("50", json[i % 2], current.Version)
+                    ?? throw new Exception("Unexpected version conflict.");
+                return current.Document.Length;
+            }, connection);
             if (await root.Count(row => row.Score == 50, CancellationToken.None) != 1 || await root.Count(row => row.Group == "same", CancellationToken.None) != 100)
                 throw new Exception("Redis benchmark indexes changed.");
+            int inserted = 0;
+            await Measure("Redis-indexed-insert", async i =>
+                (await container.AddItem("insert-" + inserted++, json[i % 2])).Length, connection);
+            if (await root.Count(row => row.Score == 50, CancellationToken.None) != inserted + 1)
+                throw new Exception("Redis insert lost an index entry.");
         }
         finally
         {

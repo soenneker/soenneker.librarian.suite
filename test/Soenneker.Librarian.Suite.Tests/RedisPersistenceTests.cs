@@ -49,6 +49,40 @@ public class RedisPersistenceTests
     }
 
     [Test]
+    public async Task Indexed_writes_recheck_revisions_and_remote_schema_changes(CancellationToken ct)
+    {
+        await using var fixture = new RedisPersistenceFixture();
+        await using var other = fixture.CreateDatabase();
+        var items = await fixture.Database.GetContainer("items", ct);
+        var remote = await other.GetContainer("items", ct);
+        await items.EnsureIndex("rank", ct);
+        await items.AddItem("MiXeD", """{"rank":1,"name":"a"}""", ct);
+        await items.AddItem("second", """{"rank":2,"name":"z"}""", ct);
+        Check(await remote.CountByIndex("rank", 2, cancellationToken: ct) == 1, "Cached insert missed an index.");
+        await items.DeleteItem("second", ct);
+        var initial = (await items.GetItemWithVersion("mixed", ct))!;
+        var attempts = await Task.WhenAll(Enumerable.Range(0, 32).Select(i =>
+            items.UpdateItemIfVersion("MIXED", $$"""{"rank":1,"name":"b","payload":{{i}}}""", initial.Version, ct).AsTask()));
+        var winner = attempts.Single(result => result is not null)!;
+        Check(await remote.GetItemWithVersion("mixed", ct) == winner, "The winning revision and payload must match.");
+        Check(!await items.DeleteItemIfVersion("mixed", initial.Version, ct), "A stale delete succeeded.");
+        Check(await items.UpdateItemIfVersion("mixed", "invalid", initial.Version, ct) is null, "A stale update succeeded.");
+        await remote.EnsureIndex("name", ct);
+        var changed = await items.UpdateItemIfVersion("mixed", """{"rank":1,"name":"c"}""", winner.Version, ct);
+        Check(changed is not null && changed == await remote.GetItemWithVersion("mixed", ct), "Fallback lost the revision.");
+        Check((await items.GetAllIds(ct)).Single() == "MiXeD", "An update changed ID casing.");
+        Check(await remote.CountByIndex("name", "b", cancellationToken: ct) == 0, "Old index membership survived.");
+        Check(await remote.CountByIndex("name", "c", cancellationToken: ct) == 1, "New index membership missing.");
+        Check(await items.DeleteItemIfVersion("mixed", changed!.Version, ct), "Current revision could not delete.");
+        Check(!await items.DeleteItemIfVersion("mixed", changed.Version, ct), "Repeated conditional delete succeeded.");
+        Check(await remote.CountByIndex("rank", 1, cancellationToken: ct) == 0, "Delete left an index entry.");
+        Check(await items.UpdateItem("missing", "invalid", ct) is null, "Missing update parsed invalid JSON.");
+        await remote.EnsureIndex("extra", ct);
+        await items.AddItem("new", """{"extra":42}""", ct);
+        Check(await remote.CountByIndex("extra", 42, cancellationToken: ct) == 1, "Cached insert ignored a remote index.");
+    }
+
+    [Test]
     public async Task Legacy_revision_is_initialized_once_for_concurrent_readers(CancellationToken ct)
     {
         await using var fixture = new RedisPersistenceFixture();

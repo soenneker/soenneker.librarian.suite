@@ -115,6 +115,31 @@ public sealed partial class RedisLibrarianContainer
 
     // For a guarded update the caller already supplied the old JSON. Propose its index
     // deltas locally, then verify the schema, old fields and exact JSON inside the commit.
+    private RedisBatchCommands? PrepareIndexedInsert(RedisBatchIndex[] paths, string id, string normalized, string value)
+    {
+        var commands = new RedisBatchCommands(_database.UseCompactStorage);
+        RedisKey document = Document(normalized);
+        commands.IndexedInsert(Schema, Version, document, paths);
+        try
+        {
+            using JsonDocument json = JsonDocument.Parse(value);
+            foreach (RedisBatchIndex path in paths)
+            {
+                string? next = RedisIndexValue.Read(json.RootElement, path.Path);
+                if (next is not null)
+                    commands.Index(document, path.Index, path.Distinct, path.Present, default, path.Bucket(next),
+                        path.Field, path.SortField, normalized, null, next, false);
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or ArgumentException)
+        {
+            // An existing ID takes precedence over validating the new document.
+            return null;
+        }
+        commands.Write(document, Ids, normalized, id, value, hasId: false);
+        return commands;
+    }
+
     internal bool TryPrepareIndexedRow(List<LibrarianCondition> conditions, List<LibrarianWrite> writes, RedisBatchCommands commands)
     {
         return _lastBatchSchema is { Length: > 0 } paths && TryPrepareIndexedRow(conditions, writes, commands, paths, null);
