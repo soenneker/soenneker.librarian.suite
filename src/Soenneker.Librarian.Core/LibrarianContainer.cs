@@ -56,7 +56,8 @@ public sealed partial class LibrarianContainer : ILibrarianContainer
                 _logger.LogWarning("Duplicate key detected: {key} in container ({containerName})", data.Id, containerName);
         }
 
-        _logger.LogDebug("Loaded {count} items for container ({containerName})", _items.Count, containerName);
+        if (_logger.IsEnabled(LogLevel.Debug))
+            _logger.LogDebug("Loaded {count} items for container ({containerName})", _items.Count, containerName);
     }
 
     internal bool SnapshotPending { get; set; }
