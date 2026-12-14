@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -43,40 +44,57 @@ public abstract class EncryptedFileSnapshotLibrarianDatabase : SnapshotLibrarian
         if (encrypted.Length <= headerSize || !encrypted.AsSpan(0, Magic.Length).SequenceEqual(Magic))
             throw new CryptographicException("Invalid encrypted Librarian snapshot.");
         byte[] key = await _keys.GetKey(_scope, false, cancellationToken).ConfigureAwait(false);
-        byte[] plaintext = new byte[encrypted.Length - headerSize];
+        int length = encrypted.Length - headerSize;
+        byte[]? plaintext = null;
         try
         {
             ValidateKey(key);
+            plaintext = Rent(length);
             using var aes = new AesGcm(key, TagSize);
             aes.Decrypt(encrypted.AsSpan(Magic.Length, NonceSize), encrypted.AsSpan(headerSize),
-                encrypted.AsSpan(Magic.Length + NonceSize, TagSize), plaintext, _associatedData);
-            return Encoding.UTF8.GetString(plaintext);
+                encrypted.AsSpan(Magic.Length + NonceSize, TagSize), plaintext.AsSpan(0, length), _associatedData);
+            return Encoding.UTF8.GetString(plaintext, 0, length);
         }
         finally
         {
             CryptographicOperations.ZeroMemory(key);
-            CryptographicOperations.ZeroMemory(plaintext);
+            if (plaintext is not null) Release(plaintext, length);
         }
     }
 
     protected override async ValueTask WriteSnapshot(string json, CancellationToken cancellationToken)
     {
-        byte[] key = await _keys.GetKey(_scope, !File.Exists(_path), cancellationToken).ConfigureAwait(false);
-        byte[] plaintext = Encoding.UTF8.GetBytes(json);
+        int length = Encoding.UTF8.GetByteCount(json);
+        int headerSize = Magic.Length + NonceSize + TagSize;
+        int size = checked(headerSize + length);
         string temporary = _path + "." + Guid.NewGuid() + ".tmp";
+        byte[] key = await _keys.GetKey(_scope, !File.Exists(_path), cancellationToken).ConfigureAwait(false);
+        byte[]? encrypted = null;
         try
         {
-            ValidateKey(key);
-            byte[] encrypted = new byte[Magic.Length + NonceSize + TagSize + plaintext.Length];
-            Magic.CopyTo(encrypted, 0);
-            RandomNumberGenerator.Fill(encrypted.AsSpan(Magic.Length, NonceSize));
-            using (var aes = new AesGcm(key, TagSize))
-                aes.Encrypt(encrypted.AsSpan(Magic.Length, NonceSize), plaintext,
-                    encrypted.AsSpan(Magic.Length + NonceSize + TagSize), encrypted.AsSpan(Magic.Length + NonceSize, TagSize), _associatedData);
+            byte[]? plaintext = null;
+            try
+            {
+                ValidateKey(key);
+                plaintext = Rent(length);
+                Encoding.UTF8.GetBytes(json, plaintext);
+                encrypted = Rent(size);
+                Magic.CopyTo(encrypted, 0);
+                RandomNumberGenerator.Fill(encrypted.AsSpan(Magic.Length, NonceSize));
+                using var aes = new AesGcm(key, TagSize);
+                aes.Encrypt(encrypted.AsSpan(Magic.Length, NonceSize), plaintext.AsSpan(0, length),
+                    encrypted.AsSpan(headerSize, length), encrypted.AsSpan(Magic.Length + NonceSize, TagSize), _associatedData);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(key);
+                if (plaintext is not null) Release(plaintext, length);
+            }
+
             Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
             await using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.Asynchronous))
             {
-                await stream.WriteAsync(encrypted, cancellationToken).ConfigureAwait(false);
+                await stream.WriteAsync(encrypted.AsMemory(0, size), cancellationToken).ConfigureAwait(false);
                 await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
                 stream.Flush(flushToDisk: true);
             }
@@ -85,10 +103,20 @@ public abstract class EncryptedFileSnapshotLibrarianDatabase : SnapshotLibrarian
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(key);
-            CryptographicOperations.ZeroMemory(plaintext);
+            if (encrypted is not null) Release(encrypted, size);
             if (File.Exists(temporary)) File.Delete(temporary);
         }
+    }
+
+    private const int PoolLimit = 16 * 1024 * 1024;
+
+    private static byte[] Rent(int length) => length <= PoolLimit
+        ? ArrayPool<byte>.Shared.Rent(length) : GC.AllocateUninitializedArray<byte>(length);
+
+    private static void Release(byte[] buffer, int length)
+    {
+        CryptographicOperations.ZeroMemory(buffer.AsSpan(0, length));
+        if (length <= PoolLimit) ArrayPool<byte>.Shared.Return(buffer);
     }
 
     private static void ValidateKey(byte[] key)

@@ -12,11 +12,13 @@ public class FileProxy : DispatchProxy
 {
     public IFileUtil Inner = null!;
     public int Writes;
+    public int Reads;
     public Func<Stream, CancellationToken, ValueTask>? BeforeWrite;
 
     protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
     {
-        if (targetMethod!.Name == nameof(IFileUtil.WriteAtomically) && args![1] is Func<Stream, CancellationToken, ValueTask> writer)
+        if (targetMethod!.Name == nameof(IFileUtil.OpenRead)) Reads++;
+        if (targetMethod.Name == nameof(IFileUtil.WriteAtomically) && args![1] is Func<Stream, CancellationToken, ValueTask> writer)
         {
             Writes++;
             Func<Stream, CancellationToken, ValueTask>? before = BeforeWrite;

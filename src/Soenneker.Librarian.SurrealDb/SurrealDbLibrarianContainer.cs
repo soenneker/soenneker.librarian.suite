@@ -24,13 +24,13 @@ internal sealed partial class SurrealDbLibrarianContainer(SurrealDbLibrarianData
         values[parameter] = SurrealDbIndexValue.Hex(id);
         return $"type::record('{table}', ${parameter})";
     }
-    internal string Write(string record, string id, string? document, string prefix, Dictionary<string, object?> values)
+    internal string Write(string record, string idParameter, string id, string? document, string prefix, Dictionary<string, object?> values)
     {
         if (document is null) return $"DELETE {record}; ";
         using JsonDocument parsed = JsonDocument.Parse(document);
         values[prefix + "document"] = document;
         values[prefix + "original"] = id;
-        values[prefix + "sort"] = SurrealDbIndexValue.Hex(id);
+        values[prefix + "sort"] = values[idParameter];
         values[prefix + "revision"] = Guid.NewGuid().ToString("N");
         // A separate scalar map preserves exact JSON and ordinal/decimal index ordering without native type coercion.
         var keys = new Dictionary<string, string>();
@@ -45,12 +45,13 @@ internal sealed partial class SurrealDbLibrarianContainer(SurrealDbLibrarianData
             foreach (JsonProperty property in element.EnumerateObject())
             {
                 // Dotted keys cannot be addressed by the public dotted-path index contract.
-                if (property.Name.Contains('.') || property.Name.Length == 0) continue;
-                Flatten(property.Value, path.Length == 0 ? property.Name : path + "." + property.Name, values);
+                string name = property.Name;
+                if (name.Contains('.') || name.Length == 0) continue;
+                Flatten(property.Value, path.Length == 0 ? name : path + "." + name, values);
             }
         }
         else if (path.Length != 0 && element.ValueKind != JsonValueKind.Array)
-            values["k" + SurrealDbIndexValue.Hex(path)] = SurrealDbIndexValue.Encode(element);
+            values[SurrealDbIndexValue.Hex(path, "k")] = SurrealDbIndexValue.Encode(element);
     }
     public async ValueTask<LibrarianItem<string>?> GetItemWithVersion(string id, CancellationToken cancellationToken = default)
     {
@@ -72,7 +73,7 @@ internal sealed partial class SurrealDbLibrarianContainer(SurrealDbLibrarianData
         if (version is not null) { values["expected"] = version; sql = SurrealDbLibrarianDatabase.Condition($"(SELECT VALUE revision FROM {record}) = [$expected]"); }
         else if (mode == "add") sql = SurrealDbLibrarianDatabase.Condition($"(SELECT VALUE revision FROM {record}) = []");
         else if (mode == "update") sql = SurrealDbLibrarianDatabase.Condition($"(SELECT VALUE revision FROM {record}) != []");
-        sql += Write(record, id, document, "w", values);
+        sql += Write(record, "id", id, document, "w", values);
         bool committed = await database.Transaction(sql, values, token).ConfigureAwait(false);
         if (!committed && mode == "add") throw new InvalidOperationException($"Document '{id}' already exists.");
         return committed ? document is null ? "deleted" : (string)values["wrevision"]! : null;

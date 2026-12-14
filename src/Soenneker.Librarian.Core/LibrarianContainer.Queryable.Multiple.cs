@@ -54,19 +54,46 @@ public sealed partial class LibrarianContainer
             }
         }
         if (!needsSort) return CaptureMatches(plan, indexes[..length], filters, driver, driverIndex, driverFilter, smallest, cancellationToken);
-        var matches = new List<string>(Math.Min(smallest, 256));
-        foreach (string id in driverIndex.Candidates(driverFilter, false))
+        // Resolve the order key once per match, outside the sort comparisons.
+        var pool = ArrayPool<(string Id, IndexKey Key)>.Shared;
+        var matches = pool.Rent(Math.Min(smallest, 256));
+        int countMatches = 0;
+        try
         {
+            foreach (string id in driverIndex.Candidates(driverFilter, false))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!Matches(id, indexes[..length], filters, driver)) continue;
+                if (countMatches == matches.Length)
+                {
+                    var larger = pool.Rent(checked(countMatches * 2));
+                    matches.CopyTo(larger, 0);
+                    pool.Return(matches, clearArray: true);
+                    matches = larger;
+                }
+                orderIndex!.TryGetKey(id, out IndexKey key);
+                matches[countMatches++] = (id, key);
+            }
+
+            int take = Math.Min(plan.Take, Math.Max(0, countMatches - plan.Skip));
+            if (take == 0) return IndexPage.Empty;
+            matches.AsSpan(0, countMatches).Sort(static (left, right) =>
+            {
+                int comparison = left.Key.CompareTo(right.Key);
+                return comparison != 0 ? comparison : StringComparer.OrdinalIgnoreCase.Compare(left.Id, right.Id);
+            });
             cancellationToken.ThrowIfCancellationRequested();
-            if (Matches(id, indexes[..length], filters, driver)) matches.Add(id);
+            string[] documents = ArrayPool<string>.Shared.Rent(take);
+            int start = plan.Descending ? countMatches - plan.Skip - 1 : plan.Skip;
+            int step = plan.Descending ? -1 : 1;
+            for (var i = 0; i < take; i++) documents[i] = _items[matches[start + i * step].Id];
+            return new IndexPage(documents, take);
         }
-        int take = Math.Min(plan.Take, Math.Max(0, matches.Count - plan.Skip));
-        if (take == 0) return IndexPage.Empty;
-        SortMatches(matches, orderIndex!, plan.Descending);
-        cancellationToken.ThrowIfCancellationRequested();
-        string[] documents = ArrayPool<string>.Shared.Rent(take);
-        for (var i = 0; i < take; i++) documents[i] = _items[matches[plan.Skip + i]];
-        return new IndexPage(documents, take);
+        finally
+        {
+            Array.Clear(matches, 0, countMatches);
+            pool.Return(matches);
+        }
     }
 
     private static bool Matches(string id, ReadOnlySpan<DocumentIndex> indexes, ReadOnlySpan<IndexFilter> filters, int driver)
@@ -109,17 +136,5 @@ public sealed partial class LibrarianContainer
                 ArrayPool<string>.Shared.Return(documents);
             }
         }
-    }
-
-    private static void SortMatches(List<string> matches, DocumentIndex orderIndex, bool descending)
-    {
-        matches.Sort((left, right) =>
-        {
-            orderIndex.TryGetKey(left, out IndexKey a);
-            orderIndex.TryGetKey(right, out IndexKey b);
-            int comparison = a.CompareTo(b);
-            if (comparison == 0) comparison = StringComparer.OrdinalIgnoreCase.Compare(left, right);
-            return descending ? -comparison : comparison;
-        });
     }
 }

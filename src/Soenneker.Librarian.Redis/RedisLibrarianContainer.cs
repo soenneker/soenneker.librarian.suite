@@ -13,7 +13,6 @@ using Soenneker.Extensions.ValueTask;
 using Soenneker.Librarian.Abstractions;
 using Soenneker.Librarian.Abstractions.Queries;
 using Soenneker.Librarian.Abstractions.Serialization;
-using Soenneker.Utils.PooledStringBuilders;
 using StackExchange.Redis;
 
 namespace Soenneker.Librarian.Redis;
@@ -49,20 +48,8 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
 
     private string IndexedKey(string kind, string path, string? value = null)
     {
-        var builder = new PooledStringBuilder(checked(_prefix.Length + kind.Length + path.Length * 4 + (value is null ? 0 : value.Length + 1)));
-        try
-        {
-            builder.Append(_prefix);
-            builder.Append(kind);
-            builder.Append(RedisIndexValue.KeySegment(path));
-            if (value is not null)
-            {
-                builder.Append(':');
-                builder.Append(value);
-            }
-            return builder.ToString();
-        }
-        finally { builder.Dispose(); }
+        string segment = RedisIndexValue.KeySegment(path);
+        return value is null ? string.Concat(_prefix, kind, segment) : $"{_prefix}{kind}{segment}:{value}";
     }
 
     private async ValueTask<IDatabase> Store(CancellationToken token)

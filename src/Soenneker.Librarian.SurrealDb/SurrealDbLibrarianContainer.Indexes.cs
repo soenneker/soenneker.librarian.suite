@@ -12,8 +12,8 @@ namespace Soenneker.Librarian.SurrealDb;
 internal sealed partial class SurrealDbLibrarianContainer
 {
     private readonly ConcurrentDictionary<string, byte> _indexes = new(StringComparer.Ordinal);
-    private static string Field(string path) { SurrealDbIndexValue.ValidatePath(path); return "keys.k" + SurrealDbIndexValue.Hex(path); }
-    private static string Index(string path) => "idx_" + SurrealDbIndexValue.Hex(path);
+    private static string Field(string path) { SurrealDbIndexValue.ValidatePath(path); return SurrealDbIndexValue.Hex(path, "keys.k"); }
+    private static string Index(string path) => SurrealDbIndexValue.Hex(path, "idx_");
     public async ValueTask EnsureIndex(string fieldPath, CancellationToken cancellationToken = default)
     {
         Check(cancellationToken);

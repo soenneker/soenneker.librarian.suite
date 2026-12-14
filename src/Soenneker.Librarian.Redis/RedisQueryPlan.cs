@@ -156,7 +156,7 @@ public sealed class RedisQueryPlan
             if (call.Arguments.Count is < 1 or > 2 || call.Arguments[0].Type != typeof(string)) throw Unsupported();
             if (call.Arguments.Count == 2 && (call.Arguments[1].Type != typeof(StringComparison) || !Equals(Value(call.Arguments[1]), StringComparison.Ordinal))) throw Unsupported();
             string value = Value(call.Arguments[0]) as string ?? throw new ArgumentNullException("value");
-            string prefix = "3" + RedisIndexValue.Hex(value);
+            string prefix = RedisIndexValue.Hex(value, "3");
             return new RedisQueryFilter("term", Register(path), "[" + prefix + "!", "(" + prefix + "G!");
         }
         Expression? collection = null;

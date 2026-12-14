@@ -29,16 +29,30 @@ internal sealed partial class CouchDbLibrarianContainer(CouchDbLibrarianDatabase
     private string Identity(string id)
     {
         var address = LibrarianDocumentJson.Address(id, partition);
-        return "d-" + Convert.ToHexStringLower(StorageEncoding.GetBytes(address.Partition)) + "-" + Convert.ToHexStringLower(StorageEncoding.GetBytes(address.Id));
+        int partitionLength = StorageEncoding.GetByteCount(address.Partition);
+        int idLength = StorageEncoding.GetByteCount(address.Id);
+        return string.Create(checked(3 + 2 * (partitionLength + idLength)), (address, partitionLength, idLength), static (output, state) =>
+        {
+            int size = Math.Max(state.partitionLength, state.idLength);
+            Span<byte> bytes = size <= 512 ? stackalloc byte[size] : new byte[size];
+            output[0] = 'd';
+            output[1] = '-';
+            StorageEncoding.GetBytes(state.address.Partition, bytes);
+            Convert.TryToHexStringLower(bytes[..state.partitionLength], output[2..], out int written);
+            output[2 + written] = '-';
+            StorageEncoding.GetBytes(state.address.Id, bytes);
+            Convert.TryToHexStringLower(bytes[..state.idLength], output[(3 + written)..], out _);
+        });
     }
 
-    private JsonObject Encode(string id, string document, string? revision = null)
+    private JsonObject Encode(string id, string document, out string identity, string? revision = null)
     {
         JsonElement parsed = LibrarianDocumentJson.Parse(id, document, partition);
         foreach (JsonProperty property in parsed.EnumerateObject())
             if (property.Name.StartsWith('_')) throw new ArgumentException("CouchDB reserves top-level fields starting with an underscore.", nameof(document));
         var result = JsonObject.Create(parsed)!;
-        result["_id"] = Identity(id);
+        identity = Identity(id);
+        result["_id"] = identity;
         if (revision is not null) result["_rev"] = revision;
         return result;
     }
@@ -65,8 +79,8 @@ internal sealed partial class CouchDbLibrarianContainer(CouchDbLibrarianDatabase
     public async ValueTask<string> AddItem(string id, string document, CancellationToken cancellationToken = default)
     {
         Check(cancellationToken);
-        JsonObject body = Encode(id, document);
-        using HttpResponseMessage response = await database.Send(HttpMethod.Put, physical + "/" + Identity(id), body, cancellationToken).NoSync();
+        JsonObject body = Encode(id, document, out string identity);
+        using HttpResponseMessage response = await database.Send(HttpMethod.Put, physical + "/" + identity, body, cancellationToken).NoSync();
         if (response.StatusCode == HttpStatusCode.Conflict) throw new InvalidOperationException($"Document '{id}' already exists or has a conflicting revision.");
         using JsonDocument result = await CouchDbLibrarianDatabase.Read(response, cancellationToken).NoSync();
         ValidateWrite(result);
@@ -104,8 +118,13 @@ internal sealed partial class CouchDbLibrarianContainer(CouchDbLibrarianDatabase
     {
         Check(cancellationToken);
         ArgumentException.ThrowIfNullOrWhiteSpace(version);
-        JsonObject body = Encode(id, document, version);
-        using HttpResponseMessage response = await database.Send(HttpMethod.Put, physical + "/" + Identity(id), body, cancellationToken).NoSync();
+        JsonObject body = Encode(id, document, out string identity, version);
+        return await Update(identity, document, body, cancellationToken).NoSync();
+    }
+
+    private async ValueTask<LibrarianItem<string>?> Update(string identity, string document, JsonObject body, CancellationToken cancellationToken)
+    {
+        using HttpResponseMessage response = await database.Send(HttpMethod.Put, physical + "/" + identity, body, cancellationToken).NoSync();
         if (response.StatusCode == HttpStatusCode.Conflict) return null;
         using JsonDocument result = await CouchDbLibrarianDatabase.Read(response, cancellationToken).NoSync();
         return new LibrarianItem<string>(document, ValidateWrite(result));
@@ -114,10 +133,11 @@ internal sealed partial class CouchDbLibrarianContainer(CouchDbLibrarianDatabase
     public async ValueTask<string?> UpdateItem(string id, string document, CancellationToken cancellationToken = default)
     {
         Check(cancellationToken);
-        _ = Encode(id, document);
+        JsonObject body = Encode(id, document, out string identity);
         LibrarianItem<string>? current = await GetItemWithVersion(id, cancellationToken).NoSync();
         if (current is null) return null;
-        LibrarianItem<string>? updated = await UpdateItemIfVersion(id, document, current.Version, cancellationToken).NoSync();
+        body["_rev"] = current.Version;
+        LibrarianItem<string>? updated = await Update(identity, document, body, cancellationToken).NoSync();
         return updated?.Document ?? throw new LibrarianConcurrencyException($"Document '{id}' changed during the update.");
     }
     public async ValueTask<string> UpdateItemStrict(string id, string document, CancellationToken cancellationToken = default) =>
@@ -144,9 +164,15 @@ internal sealed partial class CouchDbLibrarianContainer(CouchDbLibrarianDatabase
     {
         Check(cancellationToken);
         ArgumentNullException.ThrowIfNull(ids);
-        var keys = new JsonArray();
-        foreach (string id in ids) keys.Add((JsonNode?)JsonValue.Create(Identity(id)));
         if (ids.Count == 0) return [];
+        var keys = new JsonArray();
+        var documents = new string?[ids.Count];
+        for (int i = 0; i < ids.Count; i++)
+        {
+            string identity = Identity(ids[i]);
+            documents[i] = identity;
+            keys.Add((JsonNode?)JsonValue.Create(identity));
+        }
         using HttpResponseMessage response = await database.Send(HttpMethod.Post, physical + "/_all_docs?include_docs=true", new JsonObject { ["keys"] = keys }, cancellationToken).NoSync();
         using JsonDocument result = await CouchDbLibrarianDatabase.Read(response, cancellationToken).NoSync();
         var found = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -154,7 +180,8 @@ internal sealed partial class CouchDbLibrarianContainer(CouchDbLibrarianDatabase
             if (row.TryGetProperty("doc", out JsonElement doc) && doc.ValueKind == JsonValueKind.Object &&
                 !(doc.TryGetProperty("_deleted", out JsonElement deleted) && deleted.ValueKind == JsonValueKind.True))
                 found[row.GetProperty("id").GetString()!] = Decode(doc);
-        return ids.Select(id => found.GetValueOrDefault(Identity(id))).ToArray();
+        for (int i = 0; i < documents.Length; i++) documents[i] = found.GetValueOrDefault(documents[i]!);
+        return documents;
     }
 
     private async IAsyncEnumerable<JsonElement> All([EnumeratorCancellation] CancellationToken token)

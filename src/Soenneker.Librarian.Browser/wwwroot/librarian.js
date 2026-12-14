@@ -7,8 +7,18 @@ function address(key) {
     return prefix + key;
 }
 
+let connection;
+let opening;
+
+function closeConnection() {
+    connection?.close();
+    connection = undefined;
+}
+
+globalThis.addEventListener?.("pagehide", closeConnection);
+
 function openDatabase() {
-    return new Promise((resolve, reject) => {
+    return opening ??= new Promise((resolve, reject) => {
         const request = indexedDB.open(databaseName, 1);
         let blocked = false;
         request.onupgradeneeded = () => request.result.createObjectStore(storeName);
@@ -19,31 +29,36 @@ function openDatabase() {
         };
         request.onsuccess = () => {
             if (blocked) { request.result.close(); return; }
-            request.result.onversionchange = () => request.result.close();
-            resolve(request.result);
+            const db = request.result;
+            db.onversionchange = () => {
+                if (connection === db) closeConnection();
+            };
+            db.onclose = () => {
+                if (connection === db) connection = undefined;
+            };
+            connection = db;
+            resolve(db);
         };
-    });
+    }).finally(() => { opening = undefined; });
 }
 
 async function indexedOperation(key, expected, replacement, write) {
-    const database = await openDatabase();
-    try {
-        return await new Promise((resolve, reject) => {
-            const transaction = database.transaction(storeName, write ? "readwrite" : "readonly");
-            const store = transaction.objectStore(storeName);
-            let result;
-            const request = store.get(key);
-            request.onsuccess = () => {
-                const current = request.result ?? null;
-                if (!write) { result = current; return; }
-                result = current === expected;
-                if (result) store.put(replacement, key);
-            };
-            transaction.oncomplete = () => resolve(result);
-            transaction.onabort = () => reject(transaction.error ?? new Error("Librarian IndexedDB transaction aborted."));
-            transaction.onerror = () => {}; // The abort event reports failure after rollback.
-        });
-    } finally { database.close(); }
+    const database = connection ?? await openDatabase();
+    return new Promise((resolve, reject) => {
+        const transaction = database.transaction(storeName, write ? "readwrite" : "readonly");
+        const store = transaction.objectStore(storeName);
+        let result;
+        const request = store.get(key);
+        request.onsuccess = () => {
+            const current = request.result ?? null;
+            if (!write) { result = current; return; }
+            result = current === expected;
+            if (result) store.put(replacement, key);
+        };
+        transaction.oncomplete = () => resolve(result);
+        transaction.onabort = () => reject(transaction.error ?? new Error("Librarian IndexedDB transaction aborted."));
+        transaction.onerror = () => {}; // The abort event reports failure after rollback.
+    });
 }
 
 export async function read(backend, key) {

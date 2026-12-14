@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.InteropServices;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -24,7 +25,7 @@ public sealed partial class PostgresLibrarianContainer
         var sql = "SELECT COUNT(*) FROM public.librarian_postgres_values WHERE database_key=$1 AND container=$2 AND path=$3";
         if (min is not null) { values.Add(min); sql += " AND value >= $" + (values.Count + 2); }
         if (max is not null) { values.Add(max); sql += " AND value <= $" + (values.Count + 2); }
-        await using NpgsqlCommand command = Command(connection, sql, values.ToArray());
+        await using NpgsqlCommand command = Command(connection, sql, CollectionsMarshal.AsSpan(values));
         return checked((int)(long)(await command.ExecuteScalarAsync(cancellationToken).NoSync())!);
     }
 

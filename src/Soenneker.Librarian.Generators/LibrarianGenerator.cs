@@ -30,7 +30,7 @@ public sealed class LibrarianGenerator : IIncrementalGenerator
             "Soenneker.Librarian.Abstractions.Queries.LibrarianModelAttribute",
             static (node, _) => node is TypeDeclarationSyntax, static (ctx, _) => (INamedTypeSymbol)ctx.TargetSymbol);
         var discoveredModels = context.SyntaxProvider.CreateSyntaxProvider(
-            static (node, _) => node is InvocationExpressionSyntax,
+            static (node, _) => QueryDiscovery.IsDocumentCandidate(node),
             static (ctx, _) => QueryDiscovery.DocumentType(ctx)).Where(static type => type is not null)
             .Select(static (type, _) => type!);
         var allModels = models.Collect().Combine(discoveredModels.Collect()).Select(static (input, _) => input.Left.AddRange(input.Right));
@@ -48,6 +48,7 @@ public sealed class LibrarianGenerator : IIncrementalGenerator
                     continue;
                 }
 
+                string modelName = Name(type);
                 var seen = new HashSet<string>(StringComparer.Ordinal);
                 for (INamedTypeSymbol? current = type; current is not null; current = current.BaseType)
                     foreach (ISymbol member in current.GetMembers())
@@ -86,7 +87,7 @@ public sealed class LibrarianGenerator : IIncrementalGenerator
                             or SpecialType.System_Int64 or SpecialType.System_Decimal or SpecialType.System_String
                             or SpecialType.System_Boolean;
                         text.Append("global::Soenneker.Librarian.Abstractions.Queries.GeneratedQueryMetadata.Register<")
-                            .Append(Name(type)).Append(", ").Append(Name(valueType)).Append(">(")
+                            .Append(modelName).Append(", ").Append(Name(valueType)).Append(">(")
                             .Append(Literal(member.Name)).Append(", ")
                             .Append(jsonName is null
                                 ? "null"
@@ -117,7 +118,7 @@ public sealed class LibrarianGenerator : IIncrementalGenerator
         });
 
         var calls = context.SyntaxProvider.CreateSyntaxProvider(
-            static (node, _) => node is InvocationExpressionSyntax { ArgumentList.Arguments.Count: > 0 },
+            static (node, _) => node is InvocationExpressionSyntax { ArgumentList.Arguments.Count: 1 or 2 },
             static (ctx, _) => GetCall(ctx)).Where(static call => call is not null);
         context.RegisterSourceOutput(calls.Collect(), static (output, calls) =>
         {
@@ -146,18 +147,18 @@ public sealed class LibrarianGenerator : IIncrementalGenerator
         var syntax = (InvocationExpressionSyntax)context.Node;
         SemanticModel model = context.SemanticModel;
         if (model.GetSymbolInfo(syntax).Symbol is not IMethodSymbol method ||
-            method.ContainingType.ToDisplayString() != "System.Linq.Queryable")
+            method.ContainingType.Name != "Queryable" || method.ContainingType.ToDisplayString() != "System.Linq.Queryable")
             return null;
-        bool optedIn = syntax.Ancestors().OfType<TypeDeclarationSyntax>().Any(t =>
-            model.GetDeclaredSymbol(t)?.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == QueryAttribute) == true);
-        if (!optedIn && !QueryDiscovery.IsLibrarian(QueryDiscovery.Source(syntax, method), model)) return null;
-        GeneratedCall Fallback(string error) => new(syntax.GetLocation(), error, null, optedIn);
         IMethodSymbol original = method.ReducedFrom ?? method;
         if (original.Parameters.Length != 2)
             return null;
         if (original.Parameters[1].Type is not INamedTypeSymbol parameterType ||
             parameterType.OriginalDefinition.ToDisplayString() != "System.Linq.Expressions.Expression<TDelegate>")
             return null;
+        bool optedIn = syntax.Ancestors().OfType<TypeDeclarationSyntax>().Any(t =>
+            model.GetDeclaredSymbol(t)?.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == QueryAttribute) == true);
+        if (!optedIn && !QueryDiscovery.IsLibrarian(QueryDiscovery.Source(syntax, method), model)) return null;
+        GeneratedCall Fallback(string error) => new(syntax.GetLocation(), error, null, optedIn);
         if (method.TypeArguments.Any(t => !Accessible(t)))
             return Fallback("generic, anonymous, or inaccessible query types are not supported yet");
         // Paging has no expression delegate to generate.

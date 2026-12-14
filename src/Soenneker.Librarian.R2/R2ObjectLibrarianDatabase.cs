@@ -22,7 +22,11 @@ public sealed class R2ObjectLibrarianDatabase(ICloudflareR2ObjectStore store, st
     internal static string Segment(string value)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(value);
-        return Convert.ToHexString(StorageEncoding.GetBytes(value));
+        int length = StorageEncoding.GetByteCount(value);
+        if (length > 512) return Convert.ToHexString(StorageEncoding.GetBytes(value));
+        Span<byte> bytes = stackalloc byte[length];
+        StorageEncoding.GetBytes(value, bytes);
+        return Convert.ToHexString(bytes);
     }
 
     public ValueTask<ILibrarianContainer> GetContainer(string containerName, CancellationToken cancellationToken = default)
@@ -31,7 +35,7 @@ public sealed class R2ObjectLibrarianDatabase(ICloudflareR2ObjectStore store, st
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(containerName);
         return ValueTask.FromResult<ILibrarianContainer>(_containers.GetOrAdd(containerName,
-            name => new R2ObjectLibrarianContainer(store, _prefix + Segment(name) + "/")));
+            static (name, state) => new R2ObjectLibrarianContainer(state.store, state._prefix + Segment(name) + "/"), (store, _prefix)));
     }
 
     public ValueTask Save(CancellationToken cancellationToken = default)

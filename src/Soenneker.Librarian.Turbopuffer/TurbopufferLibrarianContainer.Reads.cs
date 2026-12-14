@@ -17,20 +17,24 @@ internal sealed partial class TurbopufferLibrarianContainer
     {
         Check(cancellationToken);
         ArgumentNullException.ThrowIfNull(ids);
-        foreach (string id in ids) ValidateId(id);
+        if (ids.Count == 0) return [];
+        var documents = new Dictionary<string, string?>(Math.Min(ids.Count, 10000), StringComparer.Ordinal);
+        foreach (string id in ids)
+        {
+            ValidateId(id);
+            documents.TryAdd(id, null);
+        }
         // A single query preserves a consistent view, including duplicate/missing input IDs.
-        string[] unique = ids.Distinct(StringComparer.Ordinal).ToArray();
-        if (unique.Length > 10000) throw new ArgumentException("A turbopuffer bulk read supports at most 10,000 distinct IDs.", nameof(ids));
+        if (documents.Count > 10000) throw new ArgumentException("A turbopuffer bulk read supports at most 10,000 distinct IDs.", nameof(ids));
         var result = new string?[ids.Count];
-        if (unique.Length == 0) return result;
+        string[] unique = documents.Keys.ToArray();
         IReadOnlyList<Row> rows = await Query(Filter.In("id", unique), unique.Length, true, cancellationToken).ConfigureAwait(false);
-        var documents = new Dictionary<string, string>(StringComparer.Ordinal);
-        var requested = new HashSet<string>(unique, StringComparer.Ordinal);
         foreach (Row row in rows)
         {
             string id = Text(row, "id");
-            if (!requested.Contains(id)) throw new InvalidDataException("turbopuffer returned an unrequested document ID.");
-            documents.Add(id, Text(row, DocumentAttribute));
+            if (!documents.TryGetValue(id, out string? previous)) throw new InvalidDataException("turbopuffer returned an unrequested document ID.");
+            if (previous is not null) throw new ArgumentException("turbopuffer returned a duplicate document ID.");
+            documents[id] = Text(row, DocumentAttribute);
         }
         for (int i = 0; i < ids.Count; i++) result[i] = documents.GetValueOrDefault(ids[i]);
         return result;
@@ -53,10 +57,10 @@ internal sealed partial class TurbopufferLibrarianContainer
         catch (TurbopufferNotFoundException) { return 0; }
     }
 
-    private async ValueTask<List<Row>> ReadAll(bool includeDocument, CancellationToken token)
+    private async ValueTask<List<T>> ReadAll<T>(bool includeDocument, Func<string, Row, T> project, CancellationToken token)
     {
         Check(token);
-        var result = new List<Row>();
+        var result = new List<T>();
         string? cursor = null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         while (true)
@@ -66,24 +70,21 @@ internal sealed partial class TurbopufferLibrarianContainer
             {
                 string id = Text(row, "id");
                 if (!seen.Add(id)) throw new InvalidDataException("turbopuffer returned a repeated document while paging.");
-                result.Add(row);
+                result.Add(project(id, row));
+                cursor = id;
             }
             if (page.Count < PageSize) return result;
-            cursor = Text(page[^1], "id");
         }
     }
 
-    public async ValueTask<List<string>> GetAllIds(CancellationToken cancellationToken = default) =>
-        (await ReadAll(false, cancellationToken).ConfigureAwait(false)).Select(row => Text(row, "id")).ToList();
+    public ValueTask<List<string>> GetAllIds(CancellationToken cancellationToken = default) =>
+        ReadAll(false, static (id, _) => id, cancellationToken);
 
-    public async ValueTask<List<string>> GetAllItems(CancellationToken cancellationToken = default) =>
-        (await ReadAll(true, cancellationToken).ConfigureAwait(false)).Select(row => Text(row, DocumentAttribute)).ToList();
+    public ValueTask<List<string>> GetAllItems(CancellationToken cancellationToken = default) =>
+        ReadAll(true, static (_, row) => Text(row, DocumentAttribute), cancellationToken);
 
-    public async ValueTask<List<IdValuePair>> GetLibrarianItems(CancellationToken cancellationToken = default) =>
-        (await ReadAll(true, cancellationToken).ConfigureAwait(false)).Select(row => new IdValuePair
-        {
-            Id = Text(row, "id"), Value = Text(row, DocumentAttribute)
-        }).ToList();
+    public ValueTask<List<IdValuePair>> GetLibrarianItems(CancellationToken cancellationToken = default) =>
+        ReadAll(true, static (id, row) => new IdValuePair { Id = id, Value = Text(row, DocumentAttribute) }, cancellationToken);
 
     public async ValueTask DeleteAllItems(CancellationToken cancellationToken = default)
     {

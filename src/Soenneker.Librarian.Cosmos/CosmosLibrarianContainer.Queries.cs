@@ -14,18 +14,29 @@ namespace Soenneker.Librarian.Cosmos;
 
 internal sealed partial class CosmosLibrarianContainer
 {
-    private static string[] Segments(string path)
+    private static void ValidatePath(string path)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
-        string[] segments = path.Split('.');
-        if (segments.Any(string.IsNullOrEmpty)) throw new ArgumentException("Index paths cannot contain empty segments.", nameof(path));
-        return segments;
+        if (path[0] == '.' || path[^1] == '.' || path.Contains("..", StringComparison.Ordinal))
+            throw new ArgumentException("Index paths cannot contain empty segments.", nameof(path));
     }
-    private static string Field(string path) => "c" + string.Concat(Segments(path).Select(segment => "[" + System.Text.Json.JsonSerializer.Serialize(segment, CosmosInternalJsonContext.Default.String) + "]"));
+
+    private static string Field(string path)
+    {
+        ValidatePath(path);
+        var contract = CosmosInternalJsonContext.Default.String;
+        if (!path.Contains('.')) return "c[" + JsonSerializer.Serialize(path, contract) + "]";
+        var field = new System.Text.StringBuilder(path.Length + 12);
+        field.Append('c');
+        foreach (Range segment in path.AsSpan().Split('.'))
+            field.Append('[').Append(JsonSerializer.Serialize(path[segment], contract)).Append(']');
+        return field.ToString();
+    }
+
     public ValueTask EnsureIndex(string fieldPath, CancellationToken cancellationToken = default)
     {
         Check(cancellationToken);
-        Segments(fieldPath);
+        ValidatePath(fieldPath);
         return ValueTask.CompletedTask;
     }
     private static object? Scalar(object? value)

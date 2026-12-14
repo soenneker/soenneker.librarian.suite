@@ -31,7 +31,7 @@ internal class MongoJsonSerializer<T>(JsonTypeInfo typeInfo) : SerializerBase<T>
     {
         BsonValue value = BsonValueSerializer.Instance.Deserialize(context);
         bool excludeMetadata = typeof(Soenneker.Documents.Document.Document).IsAssignableFrom(typeof(T));
-        return JsonUtil.Deserialize(MongoJsonValue.ToJson(value, excludeMetadata), TypeInfo)!;
+        return MongoJsonValue.ConvertValue(value, excludeMetadata, TypeInfo);
     }
 
     public override void Serialize(BsonSerializationContext context, BsonSerializationArgs args, T value) =>

@@ -10,16 +10,31 @@ namespace Soenneker.Librarian.Generators;
 // remain opt-in. Inspect every write (including loop back edges) before classifying a local.
 internal static class QueryDiscovery
 {
+    private static readonly string[] Contracts =
+    {
+        "Soenneker.Librarian.Abstractions.ILibrarianContainer",
+        "Soenneker.Librarian.Abstractions.ILibrarianDatabase",
+        "Soenneker.Librarian.Abstractions.ILibrarianRepository`1"
+    };
+
+    internal static bool IsDocumentCandidate(SyntaxNode node)
+    {
+        if (node is not InvocationExpressionSyntax call) return false;
+        SimpleNameSyntax? name = call.Expression switch
+        {
+            SimpleNameSyntax direct => direct,
+            MemberAccessExpressionSyntax access => access.Name,
+            MemberBindingExpressionSyntax binding => binding.Name,
+            _ => null
+        };
+        return name?.Identifier.ValueText is "Register" or "BuildQueryable" or "BuildQueryableAcrossPartitions";
+    }
+
     internal static bool IsQueryRoot(IMethodSymbol method, Compilation compilation)
     {
         if (method.Name is not ("BuildQueryable" or "BuildQueryableAcrossPartitions") || method.TypeArguments.Length != 1)
             return false;
-        foreach (string name in new[]
-        {
-            "Soenneker.Librarian.Abstractions.ILibrarianContainer",
-            "Soenneker.Librarian.Abstractions.ILibrarianDatabase",
-            "Soenneker.Librarian.Abstractions.ILibrarianRepository`1"
-        })
+        foreach (string name in Contracts)
         {
             var contract = compilation.GetTypeByMetadataName(name);
             if (contract is null) continue;
@@ -42,10 +57,10 @@ internal static class QueryDiscovery
         bool registration = method.Name == "Register" && SymbolEqualityComparer.Default.Equals(method.ContainingType,
             context.SemanticModel.Compilation.GetTypeByMetadataName("Soenneker.Librarian.Abstractions.Serialization.LibrarianJson"));
         if (!registration && !IsQueryRoot(method, context.SemanticModel.Compilation)) return null;
-        return method.TypeArguments[0] is INamedTypeSymbol { SpecialType: SpecialType.None, TypeKind: TypeKind.Class or TypeKind.Struct, IsAnonymousType: false } type &&
-            type.ContainingNamespace.ToDisplayString() != "System" &&
-            !type.ContainingNamespace.ToDisplayString().StartsWith("System.", System.StringComparison.Ordinal)
-            ? type : null;
+        if (method.TypeArguments[0] is not INamedTypeSymbol { SpecialType: SpecialType.None, TypeKind: TypeKind.Class or TypeKind.Struct, IsAnonymousType: false } type)
+            return null;
+        string ns = type.ContainingNamespace.ToDisplayString();
+        return ns == "System" || ns.StartsWith("System.", System.StringComparison.Ordinal) ? null : type;
     }
 
     internal static ExpressionSyntax? Source(InvocationExpressionSyntax syntax, IMethodSymbol method)

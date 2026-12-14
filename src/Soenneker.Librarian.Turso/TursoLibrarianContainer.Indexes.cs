@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.InteropServices;
 using System.Collections.Generic;
 using System.Text.Json;
 using System.Threading;
@@ -36,9 +37,10 @@ internal sealed partial class TursoLibrarianContainer
 
         // Bounded keyset pages keep index construction from buffering the whole container.
         string? after = null;
+        var entries = new List<(string Id, string? Value)>();
         while (true)
         {
-            var entries = new List<(string Id, string? Value)>();
+            entries.Clear();
             string predicate = after is null ? "" : " AND id_key>$3";
             await using (DbCommand command = Command(connection,
                 "SELECT id_key,document FROM librarian_turso_documents WHERE database_key=$1 AND container=$2" + predicate + " ORDER BY id_key LIMIT 256",
@@ -91,7 +93,7 @@ internal sealed partial class TursoLibrarianContainer
                    ) page JOIN librarian_turso_documents d ON d.database_key=$1 AND d.container=$2 AND d.id_key=page.id_key
                    ORDER BY page.value {direction},page.id_key {direction}
                    """;
-        await using DbCommand command = Command(connection, sql, values.ToArray());
+        await using DbCommand command = Command(connection, sql, CollectionsMarshal.AsSpan(values));
         await using DbDataReader reader = await command.ExecuteReaderAsync(token).NoSync();
         var items = new List<T>();
         while (await reader.ReadAsync(token).NoSync()) items.Add(LibrarianJson.Deserialize<T>(reader.GetString(0))!);

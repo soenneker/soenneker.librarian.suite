@@ -96,10 +96,10 @@ public sealed class R2ObjectLibrarianContainer(ICloudflareR2ObjectStore store, s
         throw new LibrarianConcurrencyException($"Document '{id}' changed during all delete attempts.");
     }
 
-    public async ValueTask<List<IdValuePair>> GetLibrarianItems(CancellationToken cancellationToken = default)
+    private async ValueTask<List<T>> ReadAll<T>(Func<string, string, T> project, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var result = new List<IdValuePair>();
+        var result = new List<T>();
         string? cursor = null;
         var cursors = new HashSet<string>(StringComparer.Ordinal);
         do
@@ -112,7 +112,7 @@ public sealed class R2ObjectLibrarianContainer(ICloudflareR2ObjectStore store, s
                 if (value is null) continue;
                 R2DocumentEnvelope envelope = Decode(value);
                 if (key != Key(envelope.Id)) throw new InvalidDataException("R2 document identity does not match its key.");
-                if (envelope.Document is not null) result.Add(new IdValuePair { Id = envelope.Id, Value = envelope.Document });
+                if (envelope.Document is not null) result.Add(project(envelope.Id, envelope.Document));
             }
             cursor = page.Cursor;
             if (cursor is not null && !cursors.Add(cursor)) throw new InvalidDataException("R2 returned a repeated listing cursor.");
@@ -120,10 +120,15 @@ public sealed class R2ObjectLibrarianContainer(ICloudflareR2ObjectStore store, s
         return result;
     }
 
-    public async ValueTask<List<string>> GetAllItems(CancellationToken cancellationToken = default) =>
-        (await GetLibrarianItems(cancellationToken)).Select(item => item.Value).ToList();
-    public async ValueTask<List<string>> GetAllIds(CancellationToken cancellationToken = default) =>
-        (await GetLibrarianItems(cancellationToken)).Select(item => item.Id).ToList();
+    public ValueTask<List<IdValuePair>> GetLibrarianItems(CancellationToken cancellationToken = default) =>
+        ReadAll(static (id, document) => new IdValuePair { Id = id, Value = document }, cancellationToken);
+
+    public ValueTask<List<string>> GetAllItems(CancellationToken cancellationToken = default) =>
+        ReadAll(static (_, document) => document, cancellationToken);
+
+    public ValueTask<List<string>> GetAllIds(CancellationToken cancellationToken = default) =>
+        ReadAll(static (id, _) => id, cancellationToken);
+
     public async ValueTask DeleteAllItems(CancellationToken cancellationToken = default)
     {
         foreach (string id in await GetAllIds(cancellationToken))

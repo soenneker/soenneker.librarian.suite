@@ -4,11 +4,27 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Soenneker.Librarian.Abstractions;
+using Soenneker.Librarian.Abstractions.Transactions;
 
 namespace Soenneker.Librarian.Suite.Tests;
 
 public class PersistenceTests
 {
+    [Test]
+    public async ValueTask Batch_loads_all_new_containers_from_one_read(CancellationToken cancellationToken)
+    {
+        await using var fixture = new PersistenceFixture();
+        var conditions = new LibrarianCondition[32];
+        for (int i = 0; i < conditions.Length; i++)
+            conditions[i] = new LibrarianCondition($"container-{i}", "missing", null);
+
+        var batch = new LibrarianBatch([], conditions);
+        Check(await fixture.Database.Execute(batch, cancellationToken), "The empty containers should match.");
+        Check(fixture.Files.Reads == 1, "Opening a batch should read one snapshot.");
+        Check(await fixture.Database.Execute(batch, cancellationToken), "Cached containers should match.");
+        Check(fixture.Files.Reads == 1, "Cached reads should not reopen the database.");
+    }
+
 
     [Test]
     public async ValueTask Dispose_flushes_pending_changes(CancellationToken cancellationToken)

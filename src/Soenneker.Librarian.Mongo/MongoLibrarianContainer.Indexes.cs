@@ -1,7 +1,7 @@
 using Soenneker.Extensions.Task;
 using System;
 using System.Collections.Generic;
-using System.Linq;
+using System.Text.Json.Serialization.Metadata;
 using System.Threading;
 using System.Threading.Tasks;
 using MongoDB.Bson;
@@ -16,7 +16,8 @@ internal sealed partial class MongoLibrarianContainer
     private static string Path(string path)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
-        if (path.Split('.').Any(segment => segment.Length == 0 || segment[0] == '$' || segment.Contains('\0')) || path is "_id" or "_librarianVersion")
+        if (path[0] is '.' or '$' || path[^1] == '.' || path.Contains('\0') || path.Contains("..", StringComparison.Ordinal) ||
+            path.Contains(".$", StringComparison.Ordinal) || path is "_id" or "_librarianVersion")
             throw new ArgumentException("Invalid document field path.", nameof(path));
         return path;
     }
@@ -50,9 +51,19 @@ internal sealed partial class MongoLibrarianContainer
         if (take <= 0) throw new ArgumentOutOfRangeException(nameof(take));
         int direction = descending ? -1 : 1;
         BsonDocument order = range ? new BsonDocument { { path, direction }, { "_id", direction } } : new BsonDocument("_id", direction);
-        List<BsonDocument> rows = await Store.Find(filter, new FindOptions { Collation = Collation.Simple }).Sort(order).Skip(skip).Limit(take).ToListAsync(token).NoSync();
-        List<T> items = rows.Select(row => LibrarianJson.Deserialize<T>(Json(row))!).ToList();
-        return new LibrarianQueryResult<T> { Items = items, Index = path, IndexEntriesExamined = rows.Count, DocumentsDeserialized = rows.Count };
+        using IAsyncCursor<BsonDocument> cursor = await Store.Find(filter, new FindOptions { Collation = Collation.Simple })
+            .Sort(order).Skip(skip).Limit(take).ToCursorAsync(token).NoSync();
+        var items = new List<T>();
+        JsonTypeInfo<T>? contract = null;
+        while (await cursor.MoveNextAsync(token).NoSync())
+        {
+            foreach (BsonDocument row in cursor.Current)
+            {
+                contract ??= (JsonTypeInfo<T>)LibrarianJson.Contract(typeof(T));
+                items.Add(MongoJsonValue.ConvertValue(row, true, contract));
+            }
+        }
+        return new LibrarianQueryResult<T> { Items = items, Index = path, IndexEntriesExamined = items.Count, DocumentsDeserialized = items.Count };
     }
     public ValueTask<LibrarianQueryResult<T>> FindByIndex<T>(string fieldPath, object? value, int skip = 0, int take = 100, CancellationToken cancellationToken = default) => Page<T>(fieldPath, Equality(fieldPath, value), false, false, skip, take, cancellationToken);
     public ValueTask<LibrarianQueryResult<T>> FindRangeByIndex<T>(string fieldPath, object? minimum = null, object? maximum = null, bool descending = false, int skip = 0, int take = 100, CancellationToken cancellationToken = default) => Page<T>(fieldPath, Range(fieldPath, minimum, maximum), true, descending, skip, take, cancellationToken);

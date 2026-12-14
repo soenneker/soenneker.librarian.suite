@@ -111,14 +111,17 @@ internal sealed partial class MongoLibrarianContainer(string name, MongoLibraria
     {
         Check(cancellationToken);
         ArgumentNullException.ThrowIfNull(ids);
-        string[] addresses = ids.Select(id => Identity(id, partition)).ToArray();
-        if (addresses.Length == 0)
-            return [];
-        List<BsonDocument> values = await Store.Find(Builders<BsonDocument>.Filter.In("_id", addresses))
-                                               .ToListAsync(cancellationToken).NoSync();
-        Dictionary<string, string> found =
-            values.ToDictionary(value => value["_id"].AsString, Json, StringComparer.Ordinal);
-        return addresses.Select(address => found.GetValueOrDefault(address)).ToArray();
+        if (ids.Count == 0) return [];
+        var addresses = new string[ids.Count];
+        for (int i = 0; i < addresses.Length; i++) addresses[i] = Identity(ids[i], partition);
+        using IAsyncCursor<BsonDocument> cursor = await Store.Find(Builders<BsonDocument>.Filter.In("_id", addresses))
+            .ToCursorAsync(cancellationToken).NoSync();
+        var found = new Dictionary<string, string>(StringComparer.Ordinal);
+        while (await cursor.MoveNextAsync(cancellationToken).NoSync())
+            foreach (BsonDocument row in cursor.Current) found.Add(row["_id"].AsString, Json(row));
+        var result = new string?[addresses.Length];
+        for (int i = 0; i < result.Length; i++) result[i] = found.GetValueOrDefault(addresses[i]);
+        return result;
     }
 
     public async ValueTask<int> CountItems(CancellationToken cancellationToken = default)
@@ -128,14 +131,18 @@ internal sealed partial class MongoLibrarianContainer(string name, MongoLibraria
                                        .NoSync());
     }
 
-    private Task<List<BsonDocument>> All(CancellationToken token)
+    private async ValueTask<List<T>> All<T>(Func<BsonDocument, T> project, CancellationToken token)
     {
         Check(token);
-        return Store.Find(Scope).ToListAsync(token);
+        using IAsyncCursor<BsonDocument> cursor = await Store.Find(Scope).ToCursorAsync(token).NoSync();
+        var result = new List<T>();
+        while (await cursor.MoveNextAsync(token).NoSync())
+            foreach (BsonDocument row in cursor.Current) result.Add(project(row));
+        return result;
     }
 
-    public async ValueTask<List<string>> GetAllItems(CancellationToken cancellationToken = default) =>
-        (await All(cancellationToken).NoSync()).Select(Json).ToList();
+    public ValueTask<List<string>> GetAllItems(CancellationToken cancellationToken = default) =>
+        All(Json, cancellationToken);
 
     public async ValueTask<List<string>> GetAllIds(CancellationToken cancellationToken = default)
     {
@@ -148,9 +155,8 @@ internal sealed partial class MongoLibrarianContainer(string name, MongoLibraria
         return ids;
     }
 
-    public async ValueTask<List<IdValuePair>> GetLibrarianItems(CancellationToken cancellationToken = default) =>
-        (await All(cancellationToken).NoSync())
-        .Select(value => new IdValuePair { Id = value["_id"].AsString, Value = Json(value) }).ToList();
+    public ValueTask<List<IdValuePair>> GetLibrarianItems(CancellationToken cancellationToken = default) =>
+        All(static value => new IdValuePair { Id = value["_id"].AsString, Value = Json(value) }, cancellationToken);
 
     public async ValueTask DeleteAllItems(CancellationToken cancellationToken = default)
     {

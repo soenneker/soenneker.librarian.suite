@@ -89,14 +89,15 @@ public sealed class SurrealDbLibrarianDatabase : ILibrarianDatabase
         foreach (LibrarianWrite write in batch.Writes)
         {
             var container = (SurrealDbLibrarianContainer)await GetContainer(write.Container, cancellationToken).ConfigureAwait(false);
-            string record = container.Record(write.Id, "id" + i, parameters);
+            string idParameter = "id" + i;
+            string record = container.Record(write.Id, idParameter, parameters);
             if (write.CreateOnly) sql.Append(Condition($"(SELECT VALUE revision FROM {record}) = []"));
             if (write.ExpectedVersion is not null)
             {
                 parameters["expected" + i] = write.ExpectedVersion;
                 sql.Append(Condition($"(SELECT VALUE revision FROM {record}) = [$expected{i}]"));
             }
-            sql.Append(container.Write(record, write.Id, write.Value, "w" + i, parameters));
+            sql.Append(container.Write(record, idParameter, write.Id, write.Value, "w" + i, parameters));
             i++;
         }
         return await Transaction(sql.ToString(), parameters, cancellationToken).ConfigureAwait(false);

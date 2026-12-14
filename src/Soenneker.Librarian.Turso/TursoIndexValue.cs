@@ -2,38 +2,25 @@ using System;
 using System.Globalization;
 using System.Text.Json;
 using Soenneker.Librarian.Abstractions.Serialization;
-using Soenneker.Utils.PooledStringBuilders;
 
 namespace Soenneker.Librarian.Turso;
 
 internal static class TursoIndexValue
 {
-    internal static string Hex(string text, string prefix = "")
-    {
-        var builder = new PooledStringBuilder(checked(prefix.Length + text.Length * 4));
-        try
+    internal static string Hex(string text, string prefix = "") =>
+        string.Create(checked(prefix.Length + text.Length * 4), (prefix, text), static (destination, state) =>
         {
-            builder.Append(prefix);
-            AppendHex(ref builder, text);
-            return builder.ToString();
-        }
-        finally { builder.Dispose(); }
-    }
-
-    internal static void AppendHex(ref PooledStringBuilder builder, string text)
-    {
-        const string digits = "0123456789ABCDEF";
-        Span<char> destination = builder.AppendSpan(checked(text.Length * 4));
-        for (var i = 0; i < text.Length; i++)
-        {
-            char character = text[i];
-            int offset = i * 4;
-            destination[offset] = digits[character >> 12];
-            destination[offset + 1] = digits[(character >> 8) & 15];
-            destination[offset + 2] = digits[(character >> 4) & 15];
-            destination[offset + 3] = digits[character & 15];
-        }
-    }
+            const string digits = "0123456789ABCDEF";
+            state.prefix.AsSpan().CopyTo(destination);
+            int offset = state.prefix.Length;
+            foreach (char character in state.text)
+            {
+                destination[offset++] = digits[character >> 12];
+                destination[offset++] = digits[(character >> 8) & 15];
+                destination[offset++] = digits[(character >> 4) & 15];
+                destination[offset++] = digits[character & 15];
+            }
+        });
 
     internal static string Encode(object? value)
     {

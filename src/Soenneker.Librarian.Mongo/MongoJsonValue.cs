@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
-using System.Linq;
+using System.Text.Json.Serialization.Metadata;
+using Soenneker.Utils.Json;
 using System.Text;
 using System.Text.Json;
 using MongoDB.Bson;
@@ -12,7 +13,7 @@ internal static class MongoJsonValue
     internal static BsonValue FromJson(JsonElement value) => value.ValueKind switch
     {
         JsonValueKind.Object => Document(value),
-        JsonValueKind.Array => new BsonArray(value.EnumerateArray().Select(FromJson)),
+        JsonValueKind.Array => ArrayValue(value),
         JsonValueKind.String => new BsonString(value.GetString()!),
         JsonValueKind.Number when value.TryGetInt64(out long number) => new BsonInt64(number),
         JsonValueKind.Number when value.TryGetDecimal(out decimal number) => new BsonDecimal128(number),
@@ -22,6 +23,13 @@ internal static class MongoJsonValue
         _ => BsonNull.Value
     };
 
+    private static BsonArray ArrayValue(JsonElement value)
+    {
+        var result = new BsonArray(value.GetArrayLength());
+        foreach (JsonElement item in value.EnumerateArray()) result.Add(FromJson(item));
+        return result;
+    }
+
     private static BsonDocument Document(JsonElement value)
     {
         var document = new BsonDocument();
@@ -29,11 +37,30 @@ internal static class MongoJsonValue
         return document;
     }
 
-    internal static string ToJson(BsonValue value, bool excludeMetadata = false)
+    [ThreadStatic] private static ArrayBufferWriter<byte>? _scratch;
+
+    internal static string ToJson(BsonValue value, bool excludeMetadata = false) =>
+        ConvertValue<string>(value, excludeMetadata, null);
+
+    internal static T ConvertValue<T>(BsonValue value, bool excludeMetadata, JsonTypeInfo<T>? contract)
     {
-        var buffer = new ArrayBufferWriter<byte>();
-        using (var writer = new Utf8JsonWriter(buffer)) Write(writer, value, excludeMetadata);
-        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+        // A converter may reenter this method. The active buffer must remain private until it returns.
+        ArrayBufferWriter<byte> buffer = _scratch ?? new ArrayBufferWriter<byte>();
+        _scratch = null;
+        try
+        {
+            using (var writer = new Utf8JsonWriter(buffer)) Write(writer, value, excludeMetadata);
+            if (contract is null) return (T)(object)Encoding.UTF8.GetString(buffer.WrittenSpan);
+            return JsonUtil.Deserialize(buffer.WrittenSpan, contract)!;
+        }
+        finally
+        {
+            if (buffer.Capacity <= 65536)
+            {
+                buffer.Clear();
+                _scratch = buffer;
+            }
+        }
     }
 
     private static void Write(Utf8JsonWriter writer, BsonValue value, bool excludeMetadata = false)

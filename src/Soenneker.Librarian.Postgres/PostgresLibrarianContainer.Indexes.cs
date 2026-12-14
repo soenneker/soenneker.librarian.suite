@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.InteropServices;
 using System.Collections.Generic;
 using System.Text.Json;
 using System.Threading;
@@ -35,9 +36,10 @@ public sealed partial class PostgresLibrarianContainer
 
         // Bounded keyset pages keep index construction from buffering the whole container.
         string? after = null;
+        var entries = new List<(string Id, string? Value)>();
         while (true)
         {
-            var entries = new List<(string Id, string? Value)>();
+            entries.Clear();
             string predicate = after is null ? "" : " AND id_key>$3";
             await using (NpgsqlCommand command = Command(connection,
                 "SELECT id_key,document FROM public.librarian_postgres_documents WHERE database_key=$1 AND container=$2" + predicate + " ORDER BY id_key LIMIT 256",
@@ -90,7 +92,7 @@ public sealed partial class PostgresLibrarianContainer
                    ) page JOIN public.librarian_postgres_documents d ON d.database_key=$1 AND d.container=$2 AND d.id_key=page.id_key
                    ORDER BY page.value {direction},page.id_key {direction}
                    """;
-        await using NpgsqlCommand command = Command(connection, sql, values.ToArray());
+        await using NpgsqlCommand command = Command(connection, sql, CollectionsMarshal.AsSpan(values));
         await using NpgsqlDataReader reader = await command.ExecuteReaderAsync(token).NoSync();
         var items = new List<T>();
         while (await reader.ReadAsync(token).NoSync()) items.Add(LibrarianJson.Deserialize<T>(reader.GetString(0))!);

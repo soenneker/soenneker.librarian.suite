@@ -2,7 +2,6 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Configuration;
 using Soenneker.Asyncs.Locks;
 using Soenneker.Atomics.ValueBools;
-using Soenneker.Dictionaries.Singletons;
 using Soenneker.Dtos.IdValuePair;
 using Soenneker.Extensions.Task;
 using Soenneker.Extensions.ValueTask;
@@ -30,7 +29,6 @@ public sealed class FileSystemLibrarianDatabase : ILibrarianDatabase
     private readonly string _filePath;
     private readonly IFileUtil _fileUtil;
     private readonly ILogger _logger;
-    private readonly SingletonDictionary<ILibrarianContainer> _containers;
     private readonly CancellationTokenSource _cts = new();
     private readonly AsyncInitializer _initializer;
     private readonly Task _periodicSave;
@@ -63,14 +61,20 @@ public sealed class FileSystemLibrarianDatabase : ILibrarianDatabase
                 await _fileUtil.WriteAtomically(_filePath, "{}", log: false, token).NoSync();
             }
         });
-        _containers = new SingletonDictionary<ILibrarianContainer>(LoadContainer);
         _periodicSave = RunPeriodicSave(_cts.Token);
     }
 
-    private async ValueTask<ILibrarianContainer> LoadContainer(string id, CancellationToken cancellationToken)
+    // All container lifetime operations are serialized by _saveGate.
+    private async ValueTask<LibrarianContainer> GetOrLoad(string id, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_loadedContainers.TryGetValue(id, out LibrarianContainer? container)) return container;
         await _initializer.Init(cancellationToken).NoSync();
-        Dictionary<string, List<IdValuePair>> data = await Load(cancellationToken).NoSync();
+        return OpenContainer(id, await Load(cancellationToken).NoSync());
+    }
+
+    private LibrarianContainer OpenContainer(string id, Dictionary<string, List<IdValuePair>> data)
+    {
         data.TryGetValue(id, out List<IdValuePair>? containerData);
         var container = new LibrarianContainer(id, this, _logger, containerData, _batches.Gate);
         _loadedContainers[id] = container;
@@ -139,7 +143,8 @@ public sealed class FileSystemLibrarianDatabase : ILibrarianDatabase
             Dictionary<string, List<IdValuePair>> data = await Load(cancellationToken).NoSync();
             foreach (string id in dirtyContainers)
             {
-                ILibrarianContainer container = await _containers.Get(id, cancellationToken).NoSync();
+                LibrarianContainer container = _loadedContainers.TryGetValue(id, out LibrarianContainer? loaded)
+                    ? loaded : OpenContainer(id, data);
                 data[id] = await container.GetLibrarianItems(cancellationToken).NoSync();
             }
 
@@ -213,7 +218,7 @@ public sealed class FileSystemLibrarianDatabase : ILibrarianDatabase
         using (await _saveGate.Lock(cancellationToken).NoSync())
         {
             ObjectDisposedException.ThrowIf(_disposed.Value, this);
-            return await _containers.Get(containerName, cancellationToken).NoSync();
+            return await GetOrLoad(containerName, cancellationToken).NoSync();
         }
     }
 
@@ -224,15 +229,20 @@ public sealed class FileSystemLibrarianDatabase : ILibrarianDatabase
         using (await _saveGate.Lock(cancellationToken).NoSync())
         {
             ObjectDisposedException.ThrowIf(_disposed.Value, this);
-            for (int i = 0; i < batch.Writes.Count; i++)
+            Dictionary<string, List<IdValuePair>>? data = null;
+            int writeCount = batch.Writes.Count;
+            for (int i = 0; i < writeCount + batch.Conditions.Count; i++)
             {
-                string name = batch.Writes[i].Container;
-                if (!_loadedContainers.ContainsKey(name)) await _containers.Get(name, cancellationToken).NoSync();
-            }
-            for (int i = 0; i < batch.Conditions.Count; i++)
-            {
-                string name = batch.Conditions[i].Container;
-                if (!_loadedContainers.ContainsKey(name)) await _containers.Get(name, cancellationToken).NoSync();
+                string name = i < writeCount ? batch.Writes[i].Container : batch.Conditions[i - writeCount].Container;
+                if (_loadedContainers.ContainsKey(name)) continue;
+                if (data is null)
+                {
+                    await _initializer.Init(cancellationToken).NoSync();
+                    data = await Load(cancellationToken).NoSync();
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                OpenContainer(name, data);
             }
             return await _batches.Execute(batch, _loadedContainers, PersistBatch, cancellationToken).NoSync();
         }
@@ -264,9 +274,10 @@ public sealed class FileSystemLibrarianDatabase : ILibrarianDatabase
         {
             ObjectDisposedException.ThrowIf(_disposed.Value, this);
             await SavePending(cancellationToken).NoSync();
-            bool removed = await _containers.Remove(containerName, cancellationToken).NoSync();
-            if (removed) _loadedContainers.Remove(containerName);
-            return removed;
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!_loadedContainers.Remove(containerName, out LibrarianContainer? container)) return false;
+            container.Dispose();
+            return true;
         }
     }
 
@@ -283,7 +294,8 @@ public sealed class FileSystemLibrarianDatabase : ILibrarianDatabase
                 // Disposal can then be retried after the backing storage recovers.
                 await SavePending(CancellationToken.None).NoSync();
                 _disposed.TrySetTrue();
-                await _containers.DisposeAsync().NoSync();
+                foreach (LibrarianContainer container in _loadedContainers.Values) container.Dispose();
+                _loadedContainers.Clear();
                 await _initializer.DisposeAsync().NoSync();
                 _cts.Dispose();
             }
