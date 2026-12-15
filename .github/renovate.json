@@ -3,5 +3,13 @@
   "automerge": true,
   "prHourlyLimit": 0,
   "autoApprove": true,
-  "semanticCommits": "disabled"
+  "semanticCommits": "disabled",
+  "packageRules": [
+    {
+      "matchManagers": ["nuget"],
+      "matchPackageNames": ["Microsoft.CodeAnalysis.CSharp"],
+      "matchCurrentValue": "/^\\[[^,]+\\]$/",
+      "enabled": false
+    }
+  ]
 }
