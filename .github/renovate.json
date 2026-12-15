@@ -6,8 +6,8 @@
   "semanticCommits": "disabled",
   "packageRules": [
     {
-      "matchManagers": ["nuget"],
-      "matchPackageNames": ["Microsoft.CodeAnalysis.CSharp"],
+      "description": "Do not update exact NuGet pins like [1.2.3]",
+      "matchManagers": [ "nuget" ],
       "matchCurrentValue": "/^\\[[^,]+\\]$/",
       "enabled": false
     }
