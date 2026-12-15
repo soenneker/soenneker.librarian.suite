@@ -11,32 +11,8 @@ public sealed class BrowserStorageRuntime(Dictionary<string, string> storage) : 
     public int Imports { get; private set; }
     public bool FailWrite { get; set; }
     public bool Disposed { get; private set; }
-    public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args)
-    {
-        try
-        {
-            return InvokeCore<TValue>(identifier, CancellationToken.None, args);
-        }
-        catch (JSException ex)
-        {
-            ex.Data["JSIdentifier"] = identifier;
-            throw;
-        }
-    }
+    public ValueTask<TValue> InvokeAsync<TValue>(string identifier, object?[]? args) => InvokeAsync<TValue>(identifier, CancellationToken.None, args);
     public ValueTask<TValue> InvokeAsync<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
-    {
-        try
-        {
-            return InvokeCore<TValue>(identifier, cancellationToken, args);
-        }
-        catch (JSException ex)
-        {
-            ex.Data["JSIdentifier"] = identifier;
-            throw;
-        }
-    }
-
-    private ValueTask<TValue> InvokeCore<TValue>(string identifier, CancellationToken cancellationToken, object?[]? args)
     {
         cancellationToken.ThrowIfCancellationRequested();
         object? result;
