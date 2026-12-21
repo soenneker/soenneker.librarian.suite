@@ -24,6 +24,7 @@ public static class LibrarianJson
         JsonTypeInfo registered = _contracts.GetOrAdd(typeof(T), typeInfo);
         if (!ReferenceEquals(registered, typeInfo))
             throw new InvalidOperationException($"A different JSON contract is already registered for {typeof(T)}.");
+        RegisteredContract<T>.Value = typeInfo;
         QueryTypes.Register<T>();
     }
 
@@ -59,10 +60,10 @@ public static class LibrarianJson
         string Name(JsonTypeInfo info) => explicitName ?? info.Options.PropertyNamingPolicy?.ConvertName(member) ?? member;
     }
 
-    public static T? Deserialize<T>(string json) => JsonUtil.Deserialize(json, (JsonTypeInfo<T>)Contract(typeof(T)));
+    public static T? Deserialize<T>(string json) => JsonUtil.Deserialize(json, RegisteredContract<T>.Value ?? (JsonTypeInfo<T>)Contract(typeof(T)));
     // JsonUtil has no non-generic metadata overload; retain the registered AOT contract here.
     public static object? Deserialize(string json, Type type) => JsonSerializer.Deserialize(json, Contract(type));
-    public static string Serialize<T>(T value) => JsonUtil.Serialize(value, (JsonTypeInfo<T>)Contract(typeof(T)));
+    public static string Serialize<T>(T value) => JsonUtil.Serialize(value, RegisteredContract<T>.Value ?? (JsonTypeInfo<T>)Contract(typeof(T)));
     // JsonUtil only accepts generic metadata; this path must preserve the runtime-selected registered contract.
     public static JsonElement Element(object? value) => JsonSerializer.SerializeToElement(value, Contract(value?.GetType() ?? typeof(string)));
 }

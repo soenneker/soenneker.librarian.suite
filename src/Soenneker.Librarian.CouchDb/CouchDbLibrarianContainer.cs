@@ -96,8 +96,8 @@ internal sealed partial class CouchDbLibrarianContainer(CouchDbLibrarianDatabase
 
     private static string ValidateWrite(JsonDocument result)
     {
-        if (!result.RootElement.TryGetProperty("ok", out JsonElement ok) || ok.ValueKind != JsonValueKind.True ||
-            !result.RootElement.TryGetProperty("rev", out JsonElement rev) || string.IsNullOrEmpty(rev.GetString()))
+        if (!result.RootElement.TryGetProperty("ok"u8, out JsonElement ok) || ok.ValueKind != JsonValueKind.True ||
+            !result.RootElement.TryGetProperty("rev"u8, out JsonElement rev) || string.IsNullOrEmpty(rev.GetString()))
             throw new HttpRequestException("CouchDB did not confirm the document write.");
         return rev.GetString()!;
     }
@@ -109,11 +109,11 @@ internal sealed partial class CouchDbLibrarianContainer(CouchDbLibrarianDatabase
         if (response.StatusCode == HttpStatusCode.NotFound)
         {
             using JsonDocument error = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(cancellationToken).NoSync());
-            if (error.RootElement.TryGetProperty("reason", out JsonElement reason) && reason.GetString() is "missing" or "deleted") return null;
+            if (error.RootElement.TryGetProperty("reason"u8, out JsonElement reason) && reason.GetString() is "missing" or "deleted") return null;
             response.EnsureSuccessStatusCode();
         }
         using JsonDocument result = await CouchDbLibrarianDatabase.Read(response, cancellationToken).NoSync();
-        return new LibrarianItem<string>(Decode(result.RootElement), result.RootElement.GetProperty("_rev").GetString()!);
+        return new LibrarianItem<string>(Decode(result.RootElement), result.RootElement.GetProperty("_rev"u8).GetString()!);
     }
 
     public async ValueTask<string?> GetItem(string id, CancellationToken cancellationToken = default) =>
@@ -183,10 +183,10 @@ internal sealed partial class CouchDbLibrarianContainer(CouchDbLibrarianDatabase
         using HttpResponseMessage response = await database.Send(HttpMethod.Post, physical + "/_all_docs?include_docs=true", new JsonObject { ["keys"] = keys }, cancellationToken).NoSync();
         using JsonDocument result = await CouchDbLibrarianDatabase.Read(response, cancellationToken).NoSync();
         var found = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (JsonElement row in result.RootElement.GetProperty("rows").EnumerateArray())
-            if (row.TryGetProperty("doc", out JsonElement doc) && doc.ValueKind == JsonValueKind.Object &&
-                !(doc.TryGetProperty("_deleted", out JsonElement deleted) && deleted.ValueKind == JsonValueKind.True))
-                found[row.GetProperty("id").GetString()!] = Decode(doc);
+        foreach (JsonElement row in result.RootElement.GetProperty("rows"u8).EnumerateArray())
+            if (row.TryGetProperty("doc"u8, out JsonElement doc) && doc.ValueKind == JsonValueKind.Object &&
+                !(doc.TryGetProperty("_deleted"u8, out JsonElement deleted) && deleted.ValueKind == JsonValueKind.True))
+                found[row.GetProperty("id"u8).GetString()!] = Decode(doc);
         for (int i = 0; i < documents.Length; i++) documents[i] = found.GetValueOrDefault(documents[i]!);
         return documents;
     }
@@ -201,16 +201,16 @@ internal sealed partial class CouchDbLibrarianContainer(CouchDbLibrarianDatabase
             if (after is not null) path += "&skip=1&startkey=" + Uri.EscapeDataString(JsonValue.Create(after)!.ToJsonString());
             using HttpResponseMessage response = await database.Send(HttpMethod.Get, path, null, token).NoSync();
             using JsonDocument result = await CouchDbLibrarianDatabase.Read(response, token).NoSync();
-            JsonElement rows = result.RootElement.GetProperty("rows");
+            JsonElement rows = result.RootElement.GetProperty("rows"u8);
             if (rows.GetArrayLength() == 0) break;
             foreach (JsonElement row in rows.EnumerateArray())
             {
                 token.ThrowIfCancellationRequested();
-                string id = row.GetProperty("id").GetString()!;
-                if (id.StartsWith("d-", StringComparison.Ordinal) && row.TryGetProperty("doc", out JsonElement doc) && doc.ValueKind == JsonValueKind.Object &&
-                    (partition is null || doc.GetProperty("partitionKey").GetString() == partition)) yield return doc;
+                string id = row.GetProperty("id"u8).GetString()!;
+                if (id.StartsWith("d-", StringComparison.Ordinal) && row.TryGetProperty("doc"u8, out JsonElement doc) && doc.ValueKind == JsonValueKind.Object &&
+                    (partition is null || doc.GetProperty("partitionKey"u8).ValueEquals(partition))) yield return doc;
             }
-            string next = rows[rows.GetArrayLength() - 1].GetProperty("id").GetString()!;
+            string next = rows[rows.GetArrayLength() - 1].GetProperty("id"u8).GetString()!;
             if (next == after) throw new HttpRequestException("CouchDB pagination did not advance.");
             after = next;
             if (rows.GetArrayLength() < 256) break;
@@ -247,7 +247,7 @@ internal sealed partial class CouchDbLibrarianContainer(CouchDbLibrarianDatabase
         // Finish keyset paging before deleting its boundary documents.
         var revisions = new List<(string Id, string Version)>();
         await foreach (JsonElement document in All(cancellationToken).ConfigureAwait(false))
-            revisions.Add((LibrarianDocumentJson.Id(document), document.GetProperty("_rev").GetString()!));
+            revisions.Add((LibrarianDocumentJson.Id(document), document.GetProperty("_rev"u8).GetString()!));
         foreach ((string id, string version) in revisions)
             if (!await DeleteItemIfVersion(id, version, cancellationToken).NoSync())
                 throw new LibrarianConcurrencyException("A document changed during the clear operation; some documents may already have been deleted.");

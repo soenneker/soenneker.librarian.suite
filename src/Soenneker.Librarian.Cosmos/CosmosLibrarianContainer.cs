@@ -37,8 +37,8 @@ internal sealed partial class CosmosLibrarianContainer(CosmosLibrarianDatabase d
         bool hasMetadata = false;
         foreach (JsonProperty property in document.EnumerateObject())
         {
-            if (!property.NameEquals("_rid") && !property.NameEquals("_self") && !property.NameEquals("_etag") &&
-                !property.NameEquals("_attachments") && !property.NameEquals("_ts")) continue;
+            if (!property.NameEquals("_rid"u8) && !property.NameEquals("_self"u8) && !property.NameEquals("_etag"u8) &&
+                !property.NameEquals("_attachments"u8) && !property.NameEquals("_ts"u8)) continue;
             hasMetadata = true;
             break;
         }
@@ -144,8 +144,8 @@ internal sealed partial class CosmosLibrarianContainer(CosmosLibrarianDatabase d
         database.Observe(name, "GetItems", response.StatusCode, response.Headers, response.Diagnostics);
         response.EnsureSuccessStatusCode();
         using JsonDocument body = await JsonDocument.ParseAsync(response.Content, cancellationToken: cancellationToken).NoSync();
-        foreach (JsonElement item in body.RootElement.GetProperty("Documents").EnumerateArray())
-            unique[(item.GetProperty("id").GetString()!, item.GetProperty("partitionKey").GetString()!)] = item;
+        foreach (JsonElement item in body.RootElement.GetProperty("Documents"u8).EnumerateArray())
+            unique[(item.GetProperty("id"u8).GetString()!, item.GetProperty("partitionKey"u8).GetString()!)] = item;
         var result = new T?[addresses.Length];
         // Materialize each occurrence separately so duplicate IDs never alias mutable document instances.
         for (int i = 0; i < addresses.Length; i++)
@@ -169,7 +169,7 @@ internal sealed partial class CosmosLibrarianContainer(CosmosLibrarianDatabase d
             database.Observe(name, "Query", response.StatusCode, response.Headers, response.Diagnostics);
             response.EnsureSuccessStatusCode();
             using JsonDocument page = await JsonDocument.ParseAsync(response.Content, cancellationToken: token).NoSync();
-            JsonElement documents = page.RootElement.GetProperty("Documents");
+            JsonElement documents = page.RootElement.GetProperty("Documents"u8);
             items.EnsureCapacity(items.Count + documents.GetArrayLength());
             foreach (JsonElement value in documents.EnumerateArray()) items.Add(materialize(value));
         }
@@ -190,7 +190,7 @@ internal sealed partial class CosmosLibrarianContainer(CosmosLibrarianDatabase d
             database.Observe(name, "Query", response.StatusCode, response.Headers, response.Diagnostics);
             response.EnsureSuccessStatusCode();
             using JsonDocument page = await JsonDocument.ParseAsync(response.Content, cancellationToken: token).NoSync();
-            foreach (JsonElement value in page.RootElement.GetProperty("Documents").EnumerateArray())
+            foreach (JsonElement value in page.RootElement.GetProperty("Documents"u8).EnumerateArray())
             {
                 if (existence) return 1;
                 if (found) throw new InvalidOperationException("Sequence contains more than one element");
@@ -220,7 +220,7 @@ internal sealed partial class CosmosLibrarianContainer(CosmosLibrarianDatabase d
             database.Observe(name, "Query", response.StatusCode, response.Headers, response.Diagnostics);
             response.EnsureSuccessStatusCode();
             using JsonDocument page = await JsonDocument.ParseAsync(response.Content, cancellationToken: cancellationToken).NoSync();
-            foreach (JsonElement document in page.RootElement.GetProperty("Documents").EnumerateArray())
+            foreach (JsonElement document in page.RootElement.GetProperty("Documents"u8).EnumerateArray())
                 await DeleteItem(LibrarianDocumentJson.Id(document), cancellationToken).NoSync();
         }
     }

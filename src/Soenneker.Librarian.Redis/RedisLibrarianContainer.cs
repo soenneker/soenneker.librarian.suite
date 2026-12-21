@@ -3,6 +3,8 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
+using Soenneker.Utils.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Soenneker.Atomics.ValueBools;
@@ -543,7 +545,7 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
                 for (var i = 0; i < length; i++)
                 {
                     var member = members[start + i].ToString();
-                    keys[i + 1] = Document(member[(member.IndexOf('!') + 1)..]);
+                    keys[i + 1] = string.Concat(_prefix, "document:", member.AsSpan(member.IndexOf('!') + 1));
                 }
                 RedisResult read = await store.ScriptEvaluateAsync(ReadIndexedItemsScript, keys,
                     [version.IsNull ? "0" : "1", version.IsNull ? "" : version]).WaitAsync(token).NoSync();
@@ -557,10 +559,15 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
                 continue;
             }
             var items = new List<T>(documents.Length);
-            foreach (RedisValue document in documents)
+            if (documents.Length != 0)
             {
                 token.ThrowIfCancellationRequested();
-                items.Add(LibrarianJson.Deserialize<T>(document.ToString())!);
+                var contract = (JsonTypeInfo<T>)LibrarianJson.Contract(typeof(T));
+                foreach (RedisValue document in documents)
+                {
+                    token.ThrowIfCancellationRequested();
+                    items.Add(JsonUtil.Deserialize(((byte[]?)document).AsSpan(), contract)!);
+                }
             }
             return new LibrarianQueryResult<T> { Items = items, Index = path, IndexEntriesExamined = members.Length, DocumentsDeserialized = documents.Length };
         }
@@ -660,8 +667,14 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
     private RedisKey Evaluate(RedisQueryFilter filter, RedisQueryCommands commands)
     {
         if (filter.Operation == "none") return commands.Empty();
-        if (filter.Operation == "in") return commands.Combine("SUNIONSTORE",
-            filter.Values!.Select(value => Bucket(filter.Path!, value)).ToArray());
+        if (filter.Operation == "in")
+        {
+            string[] values = filter.Values!;
+            var keys = new RedisKey[values.Length];
+            for (int i = 0; i < keys.Length; i++)
+                keys[i] = Bucket(filter.Path!, values[i]);
+            return commands.Combine("SUNIONSTORE", keys);
+        }
         if (TryDirectSet(filter, out RedisKey direct)) return direct;
         if (filter.Operation == "term") return commands.Range(Index(filter.Path!), filter.Minimum, filter.Maximum);
         RedisKey left = Evaluate(filter.Left!, commands);

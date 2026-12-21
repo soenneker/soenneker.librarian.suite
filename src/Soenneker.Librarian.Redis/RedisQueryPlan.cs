@@ -12,10 +12,12 @@ public sealed class RedisQueryPlan
     internal readonly List<string> Paths = [];
     internal string? Terminal;
     public RedisProjection? Projection;
+    private static readonly RedisQueryFilter _all = new("all");
+    private static readonly RedisQueryFilter _none = new("none");
     private RedisQueryFilter? _filter;
     private bool _paged;
 
-    internal RedisQueryFilter Filter => _filter ?? new RedisQueryFilter("all");
+    internal RedisQueryFilter Filter => _filter ?? _all;
     internal string? Order { get; private set; }
 
     internal bool Descending { get; private set; }
@@ -117,7 +119,7 @@ public sealed class RedisQueryPlan
 
     private RedisQueryFilter Predicate(Expression expression, ParameterExpression parameter)
     {
-        if (expression is ConstantExpression { Value: bool booleanConstant }) return new RedisQueryFilter(booleanConstant ? "all" : "none");
+        if (expression is ConstantExpression { Value: bool booleanConstant }) return booleanConstant ? _all : _none;
         if (expression is MethodCallExpression call) return MethodPredicate(call, parameter);
         if (expression is BinaryExpression binary)
         {

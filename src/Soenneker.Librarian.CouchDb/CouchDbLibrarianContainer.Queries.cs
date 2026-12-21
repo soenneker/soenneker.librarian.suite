@@ -58,7 +58,7 @@ internal sealed partial class CouchDbLibrarianContainer
             using HttpResponseMessage response =
                 await database.Send(HttpMethod.Post, physical + "/_index", body, cancellationToken).NoSync();
             using JsonDocument result = await CouchDbLibrarianDatabase.Read(response, cancellationToken).NoSync();
-            if (result.RootElement.GetProperty("result").GetString() is not ("created" or "exists"))
+            if (result.RootElement.GetProperty("result"u8).GetString() is not ("created" or "exists"))
                 throw new HttpRequestException("CouchDB did not confirm index creation.");
             _indexes.Add(fieldPath);
         }
@@ -135,7 +135,7 @@ internal sealed partial class CouchDbLibrarianContainer
         using HttpResponseMessage response =
             await database.Send(HttpMethod.Post, physical + "/_find", query, token).NoSync();
         JsonDocument result = await CouchDbLibrarianDatabase.Read(response, token).NoSync();
-        if (result.RootElement.TryGetProperty("warning", out _))
+        if (result.RootElement.TryGetProperty("warning"u8, out _))
         {
             result.Dispose();
             throw new InvalidOperationException(
@@ -152,7 +152,7 @@ internal sealed partial class CouchDbLibrarianContainer
         _ = LibrarianJson.Contract(typeof(T));
         using JsonDocument result =
             await Find(Query(path, minimum, maximum, equality, descending, skip, take, false), token).NoSync();
-        JsonElement documents = result.RootElement.GetProperty("docs");
+        JsonElement documents = result.RootElement.GetProperty("docs"u8);
         var items = new List<T>(documents.GetArrayLength());
         foreach (JsonElement document in documents.EnumerateArray())
         {
@@ -161,8 +161,8 @@ internal sealed partial class CouchDbLibrarianContainer
         }
 
         int examined =
-            result.RootElement.TryGetProperty("execution_stats", out JsonElement stats) &&
-            stats.TryGetProperty("total_keys_examined", out JsonElement keys)
+            result.RootElement.TryGetProperty("execution_stats"u8, out JsonElement stats) &&
+            stats.TryGetProperty("total_keys_examined"u8, out JsonElement keys)
                 ? keys.GetInt32()
                 : items.Count;
         return new LibrarianQueryResult<T>
@@ -188,11 +188,11 @@ internal sealed partial class CouchDbLibrarianContainer
         while (true)
         {
             using JsonDocument result = await Find(query, token).NoSync();
-            int found = result.RootElement.GetProperty("docs").GetArrayLength();
+            int found = result.RootElement.GetProperty("docs"u8).GetArrayLength();
             count = checked(count + found);
             if (found < 256)
                 return count;
-            string? next = result.RootElement.GetProperty("bookmark").GetString();
+            string? next = result.RootElement.GetProperty("bookmark"u8).GetString();
             if (string.IsNullOrEmpty(next) || next == previous)
                 throw new HttpRequestException("CouchDB pagination did not advance.");
             query["bookmark"] = next;
@@ -212,6 +212,6 @@ internal sealed partial class CouchDbLibrarianContainer
     {
         using JsonDocument result =
             await Find(Query(fieldPath, value, null, true, false, 0, 1, true), cancellationToken).NoSync();
-        return result.RootElement.GetProperty("docs").GetArrayLength() != 0;
+        return result.RootElement.GetProperty("docs"u8).GetArrayLength() != 0;
     }
 }

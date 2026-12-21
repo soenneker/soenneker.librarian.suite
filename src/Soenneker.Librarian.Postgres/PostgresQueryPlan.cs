@@ -11,6 +11,8 @@ public sealed class PostgresQueryPlan
 {
     internal readonly List<string> Paths = [];
     internal string? Terminal;
+    private static readonly PostgresQueryFilter _all = new("all");
+    private static readonly PostgresQueryFilter _none = new("none");
     private PostgresQueryFilter? _filter;
     internal readonly List<(string Path, bool Descending)> Orders = [];
     public PostgresProjection? Projection;
@@ -23,7 +25,7 @@ public sealed class PostgresQueryPlan
     internal readonly List<PostgresQueryStage> Stages = [];
     internal PostgresQueryStage CurrentStage => new(Filter, Orders.ToArray(), Skip, Take);
 
-    internal PostgresQueryFilter Filter => _filter ?? new PostgresQueryFilter("all");
+    internal PostgresQueryFilter Filter => _filter ?? _all;
     internal long Skip => _skip;
     internal long Take => _take;
     internal bool CountOnly => Terminal is nameof(Queryable.Count) or nameof(Queryable.LongCount) or nameof(Queryable.Any) or nameof(Queryable.All);
@@ -183,7 +185,7 @@ public sealed class PostgresQueryPlan
 
     private PostgresQueryFilter Predicate(Expression expression, ParameterExpression parameter)
     {
-        if (expression is ConstantExpression { Value: bool booleanConstant }) return new PostgresQueryFilter(booleanConstant ? "all" : "none");
+        if (expression is ConstantExpression { Value: bool booleanConstant }) return booleanConstant ? _all : _none;
         if (expression is MethodCallExpression call) return MethodPredicate(call, parameter);
         if (expression is BinaryExpression binary)
         {

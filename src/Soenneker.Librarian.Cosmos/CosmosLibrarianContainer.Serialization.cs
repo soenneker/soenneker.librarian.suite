@@ -38,9 +38,9 @@ internal sealed partial class CosmosLibrarianContainer
         writer.WriteStartObject();
         foreach (JsonProperty property in document.EnumerateObject())
         {
-            if (property.NameEquals("_etag") && (stripMetadata || version is not null)) continue;
-            if (stripMetadata && (property.NameEquals("_rid") || property.NameEquals("_self") ||
-                property.NameEquals("_attachments") || property.NameEquals("_ts"))) continue;
+            if (property.NameEquals("_etag"u8) && (stripMetadata || version is not null)) continue;
+            if (stripMetadata && (property.NameEquals("_rid"u8) || property.NameEquals("_self"u8) ||
+                property.NameEquals("_attachments"u8) || property.NameEquals("_ts"u8))) continue;
             property.WriteTo(writer);
         }
         if (version is not null) writer.WriteString("_etag", version);

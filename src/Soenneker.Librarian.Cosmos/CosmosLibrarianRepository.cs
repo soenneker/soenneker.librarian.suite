@@ -410,14 +410,26 @@ public abstract class CosmosLibrarianRepository<TDocument> : ICosmosRepository<T
         CosmosReadOptions? readOptions = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(pairs);
-        return await ReadMany(pairs.Select(pair => Identity(pair.Id, pair.PartitionKey)).ToArray(), readOptions, cancellationToken);
+        var ids = new string[pairs.Count];
+        for (var i = 0; i < ids.Length; i++)
+        {
+            IdPartitionPair pair = pairs[i];
+            ids[i] = Identity(pair.Id, pair.PartitionKey);
+        }
+        return await ReadMany(ids, readOptions, cancellationToken);
     }
 
     public virtual async ValueTask<List<TDocument>> GetAllByIdNamePairs(List<IdNamePair> pairs,
         CosmosReadOptions? readOptions = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(pairs);
-        return await ReadMany(pairs.Select(pair => pair.Id).ToArray(), readOptions, cancellationToken);
+        var ids = new string[pairs.Count];
+        for (var i = 0; i < ids.Length; i++)
+        {
+            IdNamePair pair = pairs[i];
+            ids[i] = pair.Id;
+        }
+        return await ReadMany(ids, readOptions, cancellationToken);
     }
 
     public virtual ValueTask<List<T>> GetItems<T>(string query, double? delayMs = null, CosmosReadOptions? readOptions = null, CancellationToken cancellationToken = default)

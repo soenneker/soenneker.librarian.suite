@@ -60,12 +60,12 @@ public sealed class D1LibrarianDatabase : SnapshotLibrarianDatabase
 
         using JsonDocument response =
             await Query("SELECT value FROM librarian_snapshots WHERE name = ?", [_name], cancellationToken).NoSync();
-        JsonElement rows = response.RootElement.GetProperty("result")[0].GetProperty("results");
+        JsonElement rows = response.RootElement.GetProperty("result"u8)[0].GetProperty("results"u8);
         if (rows.ValueKind != JsonValueKind.Array || rows.GetArrayLength() > 1)
             throw new InvalidDataException("Invalid D1 snapshot query result.");
         return rows.GetArrayLength() == 0
             ? null
-            : rows[0].GetProperty("value").GetString() ??
+            : rows[0].GetProperty("value"u8).GetString() ??
               throw new InvalidDataException("D1 returned a null snapshot.");
     }
 
@@ -94,11 +94,11 @@ public sealed class D1LibrarianDatabase : SnapshotLibrarianDatabase
         try
         {
             JsonElement root = response.RootElement;
-            if (!root.TryGetProperty("success", out JsonElement success) || success.ValueKind != JsonValueKind.True ||
-                (root.TryGetProperty("errors", out JsonElement errors) && errors.ValueKind == JsonValueKind.Array &&
-                 errors.GetArrayLength() > 0) || !root.TryGetProperty("result", out JsonElement results) ||
+            if (!root.TryGetProperty("success"u8, out JsonElement success) || success.ValueKind != JsonValueKind.True ||
+                (root.TryGetProperty("errors"u8, out JsonElement errors) && errors.ValueKind == JsonValueKind.Array &&
+                 errors.GetArrayLength() > 0) || !root.TryGetProperty("result"u8, out JsonElement results) ||
                 results.ValueKind != JsonValueKind.Array || results.GetArrayLength() != 1 ||
-                !results[0].TryGetProperty("success", out JsonElement statementSuccess) ||
+                !results[0].TryGetProperty("success"u8, out JsonElement statementSuccess) ||
                 statementSuccess.ValueKind != JsonValueKind.True)
                 throw new InvalidDataException("D1 rejected the Librarian query or returned an invalid result.");
             return response;

@@ -27,8 +27,8 @@ public static class LibrarianDocumentJson
     /// <summary>Returns the composite identity of a serialized Document.</summary>
     public static string Id(JsonElement document)
     {
-        string id = document.GetProperty("id").GetString()!;
-        string partition = document.GetProperty("partitionKey").GetString()!;
+        string id = document.GetProperty("id"u8).GetString()!;
+        string partition = document.GetProperty("partitionKey"u8).GetString()!;
         return id == partition ? id : partition + ":" + id;
     }
 
@@ -52,9 +52,9 @@ public static class LibrarianDocumentJson
     private static void Validate(string id, JsonElement root, string? partition)
     {
         SplitAddress(id, partition, out ReadOnlySpan<char> documentId, out ReadOnlySpan<char> partitionKey);
-        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("id", out JsonElement actualId) ||
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("id"u8, out JsonElement actualId) ||
             actualId.ValueKind != JsonValueKind.String || !actualId.ValueEquals(documentId) ||
-            !root.TryGetProperty("partitionKey", out JsonElement actualPartition) ||
+            !root.TryGetProperty("partitionKey"u8, out JsonElement actualPartition) ||
             actualPartition.ValueKind != JsonValueKind.String || !actualPartition.ValueEquals(partitionKey))
             throw new ArgumentException("Native providers require Document JSON with id and partitionKey matching Document.Id and the selected partition.", "json");
         foreach (JsonProperty property in root.EnumerateObject())
