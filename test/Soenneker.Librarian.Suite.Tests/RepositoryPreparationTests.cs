@@ -25,6 +25,20 @@ public sealed class RepositoryPreparationTests
             provider.GetRequiredService<RecordingRepositoryLifecycle>(), concurrency)).BuildServiceProvider();
 
     [Test]
+    public async Task TryAdd_preserves_the_first_version_and_only_reports_success_once(CancellationToken cancellationToken)
+    {
+        await using ServiceProvider services = Services();
+        var repository = services.GetRequiredService<ILibrarianRepository<ExampleDocument>>();
+        var document = new ExampleDocument { Id = "one", Name = "owned" };
+        Check(await repository.TryAdd(document, cancellationToken), "First create failed.");
+        var original = await repository.GetItemWithVersion("one", cancellationToken);
+        Check(!await repository.TryAdd(document, cancellationToken), "Duplicate create succeeded.");
+        Check((await repository.GetItemWithVersion("one", cancellationToken))!.Version == original!.Version, "Duplicate replaced the document.");
+        var lifecycle = services.GetRequiredService<RecordingRepositoryLifecycle>();
+        Check(lifecycle.Events.Count(value => value == "after-add") == 1, "Conflict triggered AfterAdd.");
+    }
+
+    [Test]
     public async Task Scope_covers_queries_indexes_bulk_reads_and_destructive_operations(CancellationToken cancellationToken)
     {
         await using ServiceProvider services = Services();

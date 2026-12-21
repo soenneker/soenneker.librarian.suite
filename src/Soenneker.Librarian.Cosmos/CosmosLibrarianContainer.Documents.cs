@@ -81,7 +81,13 @@ internal sealed partial class CosmosLibrarianContainer
         return address;
     }
 
-    public async ValueTask CreateDocument<T>(T document, CancellationToken cancellationToken = default) where T : Document
+    public async ValueTask CreateDocument<T>(T document, CancellationToken cancellationToken = default) where T : Document =>
+        await CreateDocumentCore(document, false, cancellationToken).ConfigureAwait(false);
+
+    public ValueTask<bool> TryAdd<T>(T document, CancellationToken cancellationToken = default) where T : Document =>
+        CreateDocumentCore(document, true, cancellationToken);
+
+    private async ValueTask<bool> CreateDocumentCore<T>(T document, bool allowConflict, CancellationToken cancellationToken) where T : Document
     {
         Check(cancellationToken);
         var address = ValidateDocument(document);
@@ -89,8 +95,10 @@ internal sealed partial class CosmosLibrarianContainer
         using ResponseMessage response = await store.CreateItemStreamAsync(content, new PartitionKey(address.Partition),
             database.ItemOptions(name, nameof(AddItem)), cancellationToken).NoSync();
         database.Observe(name, nameof(AddItem), response.StatusCode, response.Headers, response.Diagnostics);
+        if (allowConflict && response.StatusCode == HttpStatusCode.Conflict) return false;
         response.EnsureSuccessStatusCode();
         ApplyVersion(document, response.Headers.ETag);
+        return true;
     }
 
     public async ValueTask<LibrarianItem<T>?> ReplaceDocument<T>(T document, string? version = null,

@@ -77,9 +77,16 @@ internal sealed partial class TurbopufferLibrarianContainer(INamespaceService se
 
     public async ValueTask<string> AddItem(string id, string document, CancellationToken cancellationToken = default)
     {
+        if (!await TryAdd(id, document, cancellationToken).ConfigureAwait(false))
+            throw new InvalidOperationException($"Document '{id}' already exists.");
+        return document;
+    }
+
+    public async ValueTask<bool> TryAdd(string id, string document, CancellationToken cancellationToken = default)
+    {
         Check(cancellationToken);
         ValidateId(id);
-        if (!await Write(new NamespaceWriteParams
+        return await Write(new NamespaceWriteParams
         {
             UpsertRows = [Encode(id, document, Guid.NewGuid().ToString("N"))],
             UpsertCondition = Filter.Eq("id", null!),
@@ -89,8 +96,7 @@ internal sealed partial class TurbopufferLibrarianContainer(INamespaceService se
                 [DocumentAttribute] = new() { Type = "string", Filterable = false },
                 [RevisionAttribute] = new() { Type = "string" }
             }
-        }, cancellationToken).ConfigureAwait(false)) throw new InvalidOperationException($"Document '{id}' already exists.");
-        return document;
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public async ValueTask<LibrarianItem<string>?> GetItemWithVersion(string id, CancellationToken cancellationToken = default)

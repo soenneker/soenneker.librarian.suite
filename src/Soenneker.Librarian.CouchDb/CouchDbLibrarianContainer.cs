@@ -78,13 +78,20 @@ internal sealed partial class CouchDbLibrarianContainer(CouchDbLibrarianDatabase
 
     public async ValueTask<string> AddItem(string id, string document, CancellationToken cancellationToken = default)
     {
+        if (!await TryAdd(id, document, cancellationToken).ConfigureAwait(false))
+            throw new InvalidOperationException($"Document '{id}' already exists or has a conflicting revision.");
+        return document;
+    }
+
+    public async ValueTask<bool> TryAdd(string id, string document, CancellationToken cancellationToken = default)
+    {
         Check(cancellationToken);
         JsonObject body = Encode(id, document, out string identity);
         using HttpResponseMessage response = await database.Send(HttpMethod.Put, physical + "/" + identity, body, cancellationToken).NoSync();
-        if (response.StatusCode == HttpStatusCode.Conflict) throw new InvalidOperationException($"Document '{id}' already exists or has a conflicting revision.");
+        if (response.StatusCode == HttpStatusCode.Conflict) return false;
         using JsonDocument result = await CouchDbLibrarianDatabase.Read(response, cancellationToken).NoSync();
         ValidateWrite(result);
-        return document;
+        return true;
     }
 
     private static string ValidateWrite(JsonDocument result)

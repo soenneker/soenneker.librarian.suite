@@ -175,6 +175,15 @@ public abstract class CosmosLibrarianRepository<TDocument> : ICosmosRepository<T
         throw Conflict();
     }
 
+    public virtual async ValueTask<bool> TryAdd(TDocument document, CancellationToken cancellationToken = default)
+    {
+        Validate(document);
+        ICosmosLibrarianContainer store = await Store(cancellationToken);
+        if (!await store.TryAdd(document, cancellationToken)) return false;
+        if (AuditEnabled) await CreateAuditItem(CrudEventType.Create, document.Id!, document, CancellationToken.None);
+        return true;
+    }
+
     public virtual async ValueTask<string> AddItem(TDocument document, bool useQueue = false, bool excludeResponse = false, CancellationToken cancellationToken = default)
     {
         CheckQueue(useQueue);

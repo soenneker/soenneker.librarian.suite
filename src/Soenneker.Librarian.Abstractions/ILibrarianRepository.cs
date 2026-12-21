@@ -114,6 +114,9 @@ public interface ILibrarianRepository<TDocument> where TDocument : Document
     /// <returns>The ID of the added document.</returns>
     ValueTask<string> AddItem(TDocument document, CancellationToken cancellationToken = default);
 
+    /// <summary>Creates the document if absent. Returns false on a create conflict and propagates other failures.</summary>
+    ValueTask<bool> TryAdd(TDocument document, CancellationToken cancellationToken = default);
+
     /// <summary>
     /// Adds multiple documents to the repository.
     /// </summary>

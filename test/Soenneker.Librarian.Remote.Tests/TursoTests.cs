@@ -24,6 +24,8 @@ public sealed class TursoTests
             Check(await b.GetItem("a", token) == " {\"n\":1.00} ", "Exact JSON or ID identity changed.");
             Check(await b.CountByIndex("n", 1, token) == 1, "Index was not persisted.");
             var version = await a.GetItemWithVersion("A", token);
+            Check(!await b.TryAdd("a", "{\"n\":9}", token), "Duplicate create succeeded.");
+            Check(await b.CountByIndex("n", 1, token) == 1, "Duplicate create changed the index.");
             Check(await b.UpdateItemIfVersion("A", "{\"n\":2}", version!.Version, token) is not null, "Versioned write failed.");
             Check(await a.UpdateItemIfVersion("A", "{\"n\":3}", version.Version, token) is null, "Stale revision was accepted.");
             Check(await a.CountByIndex("n", 1, token) == 0 && await a.CountByIndex("n", 2, token) == 1, "Index update was not atomic.");

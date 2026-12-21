@@ -57,13 +57,20 @@ internal sealed partial class CosmosLibrarianContainer(CosmosLibrarianDatabase d
 
     public async ValueTask<string> AddItem(string id, string document, CancellationToken cancellationToken = default)
     {
+        if (!await TryAdd(id, document, cancellationToken).ConfigureAwait(false))
+            throw new InvalidOperationException($"Document '{id}' already exists.");
+        return document;
+    }
+
+    public async ValueTask<bool> TryAdd(string id, string document, CancellationToken cancellationToken = default)
+    {
         Check(cancellationToken);
         using MemoryStream content = Content(id, document);
         using ResponseMessage response = await store.CreateItemStreamAsync(content, new PartitionKey(Address(id).Partition), database.ItemOptions(name, nameof(AddItem)), cancellationToken: cancellationToken).NoSync();
         database.Observe(name, "AddItem", response.StatusCode, response.Headers, response.Diagnostics);
-        if (response.StatusCode == HttpStatusCode.Conflict) throw new InvalidOperationException($"Document '{id}' already exists.");
+        if (response.StatusCode == HttpStatusCode.Conflict) return false;
         response.EnsureSuccessStatusCode();
-        return document;
+        return true;
     }
     private async ValueTask<(string? Document, string? ETag)> Read(string id, CancellationToken token)
     {

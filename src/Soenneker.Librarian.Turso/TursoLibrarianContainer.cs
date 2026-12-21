@@ -76,12 +76,7 @@ internal sealed partial class TursoLibrarianContainer : ILibrarianContainer
     internal async ValueTask<bool> Write(DbConnection connection, string id, string? document, string mode, CancellationToken token)
     {
         string normalized = Id(id);
-        if (mode != "upsert")
-        {
-            string? existing = await Read(connection, id, token).NoSync();
-            if (mode == "add" && existing is not null) throw new InvalidOperationException($"Document '{id}' already exists.");
-            if (mode == "update" && existing is null) return false;
-        }
+        if (mode == "update" && await Read(connection, id, token).NoSync() is null) return false;
         if (document is null)
         {
             await using (DbCommand clear = Command(connection, "DELETE FROM librarian_turso_values WHERE database_key=$1 AND container=$2 AND id_key=$3", normalized))
@@ -92,6 +87,15 @@ internal sealed partial class TursoLibrarianContainer : ILibrarianContainer
             return true;
         }
 
+        await using (DbCommand command = Command(connection, """
+            INSERT INTO librarian_turso_documents (database_key,container,id_key,original_id,document,revision)
+            VALUES ($1,$2,$3,$4,$5,$6)
+            ON CONFLICT (database_key,container,id_key) DO
+            """ + (mode == "add" ? " NOTHING" : " UPDATE SET document=EXCLUDED.document,revision=EXCLUDED.revision"), normalized, id, document, Guid.NewGuid().ToString("N")))
+        {
+            if (await command.ExecuteNonQueryAsync(token).NoSync() == 0) return false;
+        }
+
         List<string> paths = await Paths(connection, token).NoSync();
         using JsonDocument? json = paths.Count > 0 ? JsonDocument.Parse(document) : null;
         var entries = new List<(string Path, string Value)>();
@@ -100,15 +104,12 @@ internal sealed partial class TursoLibrarianContainer : ILibrarianContainer
             string? value = TursoIndexValue.Read(json!.RootElement, path);
             if (value is not null) entries.Add((path, value));
         }
-        await using (DbCommand command = Command(connection, """
-            INSERT INTO librarian_turso_documents (database_key,container,id_key,original_id,document,revision)
-            VALUES ($1,$2,$3,$4,$5,$6)
-            ON CONFLICT (database_key,container,id_key) DO UPDATE SET document=EXCLUDED.document,revision=EXCLUDED.revision
-            """, normalized, id, document, Guid.NewGuid().ToString("N")))
-            await command.ExecuteNonQueryAsync(token).NoSync();
-        await using (DbCommand command = Command(connection,
-            "DELETE FROM librarian_turso_values WHERE database_key=$1 AND container=$2 AND id_key=$3", normalized))
-            await command.ExecuteNonQueryAsync(token).NoSync();
+        if (mode != "add")
+        {
+            await using (DbCommand command = Command(connection,
+                "DELETE FROM librarian_turso_values WHERE database_key=$1 AND container=$2 AND id_key=$3", normalized))
+                await command.ExecuteNonQueryAsync(token).NoSync();
+        }
         foreach ((string path, string value) in entries)
             await InsertValue(connection, normalized, path, value, token).NoSync();
         return true;
@@ -135,9 +136,15 @@ internal sealed partial class TursoLibrarianContainer : ILibrarianContainer
 
     public async ValueTask<string> AddItem(string id, string document, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(document);
-        await Mutate(id, document, "add", cancellationToken).NoSync();
+        if (!await TryAdd(id, document, cancellationToken).ConfigureAwait(false))
+            throw new InvalidOperationException($"Document '{id}' already exists.");
         return document;
+    }
+
+    public ValueTask<bool> TryAdd(string id, string document, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        return Mutate(id, document, "add", cancellationToken);
     }
 
     public async ValueTask<string?> UpdateItem(string id, string document, CancellationToken cancellationToken = default)

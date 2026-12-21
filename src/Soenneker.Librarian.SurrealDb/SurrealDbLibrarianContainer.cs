@@ -75,11 +75,20 @@ internal sealed partial class SurrealDbLibrarianContainer(SurrealDbLibrarianData
         else if (mode == "update") sql = SurrealDbLibrarianDatabase.Condition($"(SELECT VALUE revision FROM {record}) != []");
         sql += Write(record, "id", id, document, "w", values);
         bool committed = await database.Transaction(sql, values, token).ConfigureAwait(false);
-        if (!committed && mode == "add") throw new InvalidOperationException($"Document '{id}' already exists.");
         return committed ? document is null ? "deleted" : (string)values["wrevision"]! : null;
     }
     public async ValueTask<string> AddItem(string id, string document, CancellationToken cancellationToken = default)
-    { ArgumentNullException.ThrowIfNull(document); await Mutate(id, document, "add", null, cancellationToken).ConfigureAwait(false); return document; }
+    {
+        if (!await TryAdd(id, document, cancellationToken).ConfigureAwait(false))
+            throw new InvalidOperationException($"Document '{id}' already exists.");
+        return document;
+    }
+
+    public async ValueTask<bool> TryAdd(string id, string document, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        return await Mutate(id, document, "add", null, cancellationToken).ConfigureAwait(false) is not null;
+    }
     public async ValueTask<string?> UpdateItem(string id, string document, CancellationToken cancellationToken = default)
     { ArgumentNullException.ThrowIfNull(document); return await Mutate(id, document, "update", null, cancellationToken).ConfigureAwait(false) is null ? null : document; }
     public async ValueTask<string> UpdateItemStrict(string id, string document, CancellationToken cancellationToken = default) => await UpdateItem(id, document, cancellationToken).ConfigureAwait(false) ?? throw new KeyNotFoundException($"Document '{id}' does not exist.");

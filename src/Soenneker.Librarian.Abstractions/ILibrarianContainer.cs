@@ -159,6 +159,9 @@ public interface ILibrarianContainer : IDisposable
     /// <returns>The added document.</returns>
     ValueTask<string> AddItem(string id, string document, CancellationToken cancellationToken = default);
 
+    /// <summary>Creates the document if absent. Returns false on a create conflict and propagates other failures.</summary>
+    ValueTask<bool> TryAdd(string id, string document, CancellationToken cancellationToken = default);
+
     /// <summary>
     /// Retrieves a document by its ID.
     /// </summary>

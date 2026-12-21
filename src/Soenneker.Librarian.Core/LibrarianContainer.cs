@@ -76,28 +76,35 @@ public sealed partial class LibrarianContainer : ILibrarianContainer
 
     public async ValueTask<string> AddItem(string id, string item, CancellationToken cancellationToken = default)
     {
+        if (!await TryAdd(id, item, cancellationToken).ConfigureAwait(false))
+            throw new InvalidOperationException($"Failed to add item ({id})");
+        return item;
+    }
+
+    public async ValueTask<bool> TryAdd(string id, string document, CancellationToken cancellationToken = default)
+    {
         ThrowIfDisposed();
         using (await _mutationGate.Lock(cancellationToken).NoSync())
         {
             ThrowIfDisposed();
             ArgumentNullException.ThrowIfNull(id);
-            ArgumentNullException.ThrowIfNull(item);
+            ArgumentNullException.ThrowIfNull(document);
             if (_items.ContainsKey(id))
-                throw new InvalidOperationException($"Failed to add item ({id})");
-            IndexKey?[] keys = PrepareIndexKeys(item);
+                return false;
+            IndexKey?[] keys = PrepareIndexKeys(document);
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                _items[id] = item;
+                _items[id] = document;
                 _versions.Remove(id);
                 InvalidateSnapshot();
                 ApplyIndexKeys(id, keys);
-                UpdateAutomaticIndexes(id, item);
+                UpdateAutomaticIndexes(id, document);
             }
             finally { Array.Clear(keys); }
         }
         await _database.MarkDirty(_containerName, CancellationToken.None).NoSync();
-        return item;
+        return true;
     }
 
     public IQueryable<T> BuildQueryable<T>()

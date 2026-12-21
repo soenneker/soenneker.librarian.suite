@@ -15,6 +15,9 @@ public interface ICosmosLibrarianContainer : ILibrarianContainer
     /// <summary>Reads typed documents through the native bulk API, preserving input order, missing slots, and independent instances for duplicate IDs.</summary>
     ValueTask<T?[]> ReadDocuments<T>(IReadOnlyList<string> ids, CancellationToken cancellationToken = default) where T : Soenneker.Documents.Document.Document;
 
+    /// <summary>Creates a typed document without a read or response body. Only a Cosmos conflict (409) returns false.</summary>
+    ValueTask<bool> TryAdd<T>(T document, CancellationToken cancellationToken = default) where T : Soenneker.Documents.Document.Document;
+
     /// <summary>Creates a native typed document, validating its address and suppressing the unused response body.</summary>
     ValueTask CreateDocument<T>(T document, CancellationToken cancellationToken = default) where T : Soenneker.Documents.Document.Document;
 

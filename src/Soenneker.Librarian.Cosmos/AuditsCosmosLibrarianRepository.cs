@@ -21,6 +21,8 @@ public sealed class AuditsCosmosLibrarianRepository : CosmosLibrarianRepository<
         GetAllByPartitionKey(partitionKey, readOptions: readOptions, cancellationToken: cancellationToken);
     ValueTask IAuditsRepository.UpdateItem(string id, AuditDocument document, bool useQueue, bool excludeResponse, CosmosWriteOptions? writeOptions, CancellationToken cancellationToken) =>
         throw new NotSupportedException("Audit records are immutable.");
+    public override ValueTask<bool> TryAdd(AuditDocument document, CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("Use repository audit creation.");
     public override ValueTask<string> AddItem(AuditDocument document, bool useQueue = false, bool excludeResponse = false, CancellationToken cancellationToken = default) =>
         throw new NotSupportedException("Use repository audit creation.");
 }

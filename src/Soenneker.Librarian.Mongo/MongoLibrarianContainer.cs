@@ -59,6 +59,22 @@ internal sealed partial class MongoLibrarianContainer(string name, MongoLibraria
         return new MongoQueryable<T>(database.BuildQueryable<T>(name, partition), Check);
     }
 
+    public async ValueTask<bool> TryAdd(string id, string document, CancellationToken cancellationToken = default)
+    {
+        Check(cancellationToken);
+        BsonDocument encoded = Encode(id, document, partition);
+        try
+        {
+            UpdateResult result = await Store.UpdateOneAsync(Filter(id), new BsonDocument("$setOnInsert", encoded),
+                new UpdateOptions { IsUpsert = true }, cancellationToken).NoSync();
+            return result.UpsertedId is not null;
+        }
+        catch (MongoWriteException e) when (e.WriteError.Category == ServerErrorCategory.DuplicateKey)
+        {
+            return false;
+        }
+    }
+
     public async ValueTask<string> AddItem(string id, string document, CancellationToken cancellationToken = default)
     {
         Check(cancellationToken);

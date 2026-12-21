@@ -18,6 +18,25 @@ namespace Soenneker.Librarian.Suite.Tests;
 public sealed class CosmosAllocationTests
 {
     [Test]
+    public async Task TryAdd_uses_one_create_per_attempt_and_only_suppresses_conflicts(CancellationToken cancellationToken)
+    {
+        await using var fixture = new CosmosRepositoryAdapterFixture();
+        var repository = fixture.Resolve<CosmosAdapterRepository>();
+        var document = new NativeDocument { DocumentId = "one", PartitionKey = "org" };
+        fixture.Store.SetupSequence(c => c.CreateItemStreamAsync(It.IsAny<Stream>(), new PartitionKey("org"),
+                It.Is<ItemRequestOptions>(o => o.EnableContentResponseOnWrite == false), cancellationToken))
+            .ReturnsAsync(new ResponseMessage(HttpStatusCode.Created))
+            .ReturnsAsync(new ResponseMessage(HttpStatusCode.Conflict))
+            .ReturnsAsync(new ResponseMessage(HttpStatusCode.ServiceUnavailable));
+        Check(await repository.TryAdd(document, cancellationToken), "Create failed.");
+        Check(!await repository.TryAdd(document, cancellationToken), "Conflict reported success.");
+        try { await repository.TryAdd(document, cancellationToken); throw new Exception("Service failure was hidden."); }
+        catch (CosmosException e) when (e.StatusCode == HttpStatusCode.ServiceUnavailable) { }
+        fixture.Store.Verify(c => c.ReadItemStreamAsync(It.IsAny<string>(), It.IsAny<PartitionKey>(), It.IsAny<ItemRequestOptions>(),
+            It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Test]
     public async Task Factory_recovers_after_failed_initialization_and_transient_reads(CancellationToken cancellationToken)
     {
         await using var fixture = new CosmosRepositoryAdapterFixture();

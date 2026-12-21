@@ -56,12 +56,20 @@ public sealed class R2ObjectLibrarianContainer(ICloudflareR2ObjectStore store, s
 
     public async ValueTask<string> AddItem(string id, string document, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(document);
-        CloudflareR2Object? current = await store.Read(Key(id), cancellationToken: cancellationToken);
-        if (current is not null && Decode(current).Document is not null ||
-            await Write(id, document, current?.ETag, cancellationToken) is null)
+        if (!await TryAdd(id, document, cancellationToken).ConfigureAwait(false))
             throw new R2LibrarianItemAlreadyExistsException(id);
         return document;
+    }
+
+    public async ValueTask<bool> TryAdd(string id, string document, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        if (await Write(id, document, null, cancellationToken) is not null) return true;
+
+        // A deleted key still has a tombstone. Replace it only if its ETag is unchanged.
+        CloudflareR2Object? current = await store.Read(Key(id), cancellationToken: cancellationToken);
+        return current is not null && Decode(current).Document is null &&
+            await Write(id, document, current.ETag, cancellationToken) is not null;
     }
 
     public async ValueTask<string?> GetItem(string id, CancellationToken cancellationToken = default) =>

@@ -268,6 +268,20 @@ public class LibrarianRepository<TDocument> : ILibrarianRepository<TDocument> wh
         return document.Id!;
     }
 
+    public virtual async ValueTask<bool> TryAdd(TDocument document, CancellationToken cancellationToken = default)
+    {
+        if (_log && Logger.IsEnabled(LogLevel.Debug))
+            Logger.LogDebug("-- LIBRARIAN: {method} ({type})", nameof(TryAdd), typeof(TDocument).Name);
+        ArgumentNullException.ThrowIfNull(document);
+        string? id = document.Id;
+        if (_lifecycle is not null) await _lifecycle.BeforeAdd(document, cancellationToken).NoSync();
+        Validate(document, id);
+        if (!await (await GetContainer(cancellationToken).NoSync()).TryAdd(document.Id!, LibrarianJson.Serialize(document), cancellationToken).NoSync())
+            return false;
+        if (_lifecycle is not null) await _lifecycle.AfterAdd(document).NoSync();
+        return true;
+    }
+
     private async ValueTask<List<TDocument>> WriteItems(List<TDocument> documents,
         Func<TDocument, CancellationToken, ValueTask<string>> write, CancellationToken cancellationToken)
     {

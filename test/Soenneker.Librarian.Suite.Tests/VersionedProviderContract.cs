@@ -43,7 +43,10 @@ internal static class VersionedProviderContract
         catch (OperationCanceledException) { }
         LibrarianItem<string> current = (await first.GetItemWithVersion("counter"))!;
         Check(await first.DeleteItemIfVersion("counter", current.Version), "Current version delete failed.");
-        await first.AddItem("counter", current.Document);
+        Check(await first.TryAdd("counter", current.Document), "TryAdd failed to recreate a deleted document.");
+        var recreated = (await first.GetItemWithVersion("counter"))!;
+        Check(!await second.TryAdd("counter", original.Document), "Duplicate TryAdd succeeded.");
+        Check((await first.GetItemWithVersion("counter"))!.Version == recreated.Version, "Duplicate TryAdd changed the revision.");
         Check(!await first.DeleteItemIfVersion("counter", current.Version), "Delete/recreate reused a version.");
     }
 

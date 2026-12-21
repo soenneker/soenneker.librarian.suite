@@ -305,9 +305,13 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
 
     public async ValueTask<string> AddItem(string id, string document, CancellationToken cancellationToken = default)
     {
-        if (!await Mutate("add", id, document, cancellationToken).NoSync()) throw new InvalidOperationException($"Document '{id}' already exists.");
+        if (!await TryAdd(id, document, cancellationToken).ConfigureAwait(false))
+            throw new InvalidOperationException($"Document '{id}' already exists.");
         return document;
     }
+
+    public ValueTask<bool> TryAdd(string id, string document, CancellationToken cancellationToken = default) =>
+        Mutate("add", id, document, cancellationToken);
 
     public async ValueTask<string?> UpdateItem(string id, string document, CancellationToken cancellationToken = default) =>
         await Mutate("update", id, document, cancellationToken).NoSync() ? document : null;

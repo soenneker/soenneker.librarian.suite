@@ -75,18 +75,22 @@ public sealed partial class PostgresLibrarianContainer : ILibrarianContainer
     internal async ValueTask<bool> Write(NpgsqlConnection connection, string id, string? document, string mode, CancellationToken token)
     {
         string normalized = Id(id);
-        if (mode != "upsert")
-        {
-            string? existing = await Read(connection, id, token).NoSync();
-            if (mode == "add" && existing is not null) throw new InvalidOperationException($"Document '{id}' already exists.");
-            if (mode == "update" && existing is null) return false;
-        }
+        if (mode == "update" && await Read(connection, id, token).NoSync() is null) return false;
         if (document is null)
         {
             await using NpgsqlCommand delete = Command(connection,
                 "DELETE FROM public.librarian_postgres_documents WHERE database_key=$1 AND container=$2 AND id_key=$3", normalized);
             await delete.ExecuteNonQueryAsync(token).NoSync();
             return true;
+        }
+
+        await using (NpgsqlCommand command = Command(connection, """
+            INSERT INTO public.librarian_postgres_documents (database_key,container,id_key,original_id,document,body)
+            VALUES ($1,$2,$3,$4,$5,(CASE WHEN pg_input_is_valid($5,'jsonb') THEN $5 ELSE NULL END)::jsonb)
+            ON CONFLICT (database_key,container,id_key) DO
+            """ + (mode == "add" ? " NOTHING" : " UPDATE SET document=EXCLUDED.document,body=EXCLUDED.body,revision=gen_random_uuid()"), normalized, id, document))
+        {
+            if (await command.ExecuteNonQueryAsync(token).NoSync() == 0) return false;
         }
 
         List<string> paths = await Paths(connection, token).NoSync();
@@ -97,15 +101,12 @@ public sealed partial class PostgresLibrarianContainer : ILibrarianContainer
             string? value = PostgresIndexValue.Read(json!.RootElement, path);
             if (value is not null) entries.Add((path, value));
         }
-        await using (NpgsqlCommand command = Command(connection, """
-            INSERT INTO public.librarian_postgres_documents (database_key,container,id_key,original_id,document,body)
-            VALUES ($1,$2,$3,$4,$5,(CASE WHEN pg_input_is_valid($5,'jsonb') THEN $5 ELSE NULL END)::jsonb)
-            ON CONFLICT (database_key,container,id_key) DO UPDATE SET document=EXCLUDED.document,body=EXCLUDED.body,revision=gen_random_uuid()
-            """, normalized, id, document))
-            await command.ExecuteNonQueryAsync(token).NoSync();
-        await using (NpgsqlCommand command = Command(connection,
-            "DELETE FROM public.librarian_postgres_values WHERE database_key=$1 AND container=$2 AND id_key=$3", normalized))
-            await command.ExecuteNonQueryAsync(token).NoSync();
+        if (mode != "add")
+        {
+            await using (NpgsqlCommand command = Command(connection,
+                "DELETE FROM public.librarian_postgres_values WHERE database_key=$1 AND container=$2 AND id_key=$3", normalized))
+                await command.ExecuteNonQueryAsync(token).NoSync();
+        }
         foreach ((string path, string value) in entries)
             await InsertValue(connection, normalized, path, value, token).NoSync();
         return true;
@@ -132,9 +133,15 @@ public sealed partial class PostgresLibrarianContainer : ILibrarianContainer
 
     public async ValueTask<string> AddItem(string id, string document, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(document);
-        await Mutate(id, document, "add", cancellationToken).NoSync();
+        if (!await TryAdd(id, document, cancellationToken).ConfigureAwait(false))
+            throw new InvalidOperationException($"Document '{id}' already exists.");
         return document;
+    }
+
+    public ValueTask<bool> TryAdd(string id, string document, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        return Mutate(id, document, "add", cancellationToken);
     }
 
     public async ValueTask<string?> UpdateItem(string id, string document, CancellationToken cancellationToken = default)
