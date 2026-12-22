@@ -18,15 +18,19 @@ internal sealed partial class SurrealDbLibrarianContainer(SurrealDbLibrarianData
     public void Dispose() => _disposed = true;
     public IQueryable<T> BuildQueryable<T>() { Check(); return new LibrarianQueryable<T>(new SurrealDbQueryProvider<T>(this)); }
 
-    internal string Record(string id, string parameter, Dictionary<string, object?> values)
+    internal SurrealDbMutation Prepare(string id, string? document, string mode, string? version, string suffix, Dictionary<string, object?> values)
     {
+        string idParameter = "id" + suffix;
         ArgumentNullException.ThrowIfNull(id);
-        values[parameter] = SurrealDbIndexValue.Hex(id);
-        return $"type::record('{table}', ${parameter})";
-    }
-    internal string Write(string record, string idParameter, string id, string? document, string prefix, Dictionary<string, object?> values)
-    {
-        if (document is null) return $"DELETE {record}; ";
+        values[idParameter] = SurrealDbIndexValue.Hex(id);
+        string? expected = null;
+        if (version is not null)
+        {
+            expected = "expected" + suffix;
+            values[expected] = version;
+        }
+        if (document is null) return new SurrealDbMutation(table, idParameter, null, mode, expected);
+        string prefix = "w" + suffix;
         using JsonDocument parsed = JsonDocument.Parse(document);
         values[prefix + "document"] = document;
         values[prefix + "original"] = id;
@@ -36,7 +40,7 @@ internal sealed partial class SurrealDbLibrarianContainer(SurrealDbLibrarianData
         var keys = new Dictionary<string, string>();
         Flatten(parsed.RootElement, "", keys);
         values[prefix + "keys"] = keys;
-        return $"UPSERT {record} CONTENT {{document: ${prefix}document, original: ${prefix}original, sort: ${prefix}sort, revision: ${prefix}revision, keys: ${prefix}keys}}; ";
+        return new SurrealDbMutation(table, idParameter, prefix, mode, expected);
     }
     private static void Flatten(JsonElement element, string path, Dictionary<string, string> values)
     {
@@ -56,9 +60,9 @@ internal sealed partial class SurrealDbLibrarianContainer(SurrealDbLibrarianData
     public async ValueTask<LibrarianItem<string>?> GetItemWithVersion(string id, CancellationToken cancellationToken = default)
     {
         Check(cancellationToken);
-        var values = new Dictionary<string, object?>();
-        string record = Record(id, "id", values);
-        SurrealDbResponse response = await database.Query($"SELECT VALUE [document, revision] FROM {record};", values, cancellationToken).ConfigureAwait(false);
+        ArgumentNullException.ThrowIfNull(id);
+        var values = new Dictionary<string, object?> { ["id"] = SurrealDbIndexValue.Hex(id) };
+        SurrealDbResponse response = await database.Query($"SELECT VALUE [document, revision] FROM type::record('{table}', $id);", values, cancellationToken).ConfigureAwait(false);
         string[]? item = response.GetValues<string[]>(0).SingleOrDefault();
         return item is null ? null : new LibrarianItem<string>(item[0], item[1]);
     }
@@ -67,14 +71,9 @@ internal sealed partial class SurrealDbLibrarianContainer(SurrealDbLibrarianData
     private async ValueTask<string?> Mutate(string id, string? document, string mode, string? version, CancellationToken token)
     {
         Check(token);
-        var values = new Dictionary<string, object?>();
-        string record = Record(id, "id", values);
-        string sql = "";
-        if (version is not null) { values["expected"] = version; sql = SurrealDbLibrarianDatabase.Condition($"(SELECT VALUE revision FROM {record}) = [$expected]"); }
-        else if (mode == "add") sql = SurrealDbLibrarianDatabase.Condition($"(SELECT VALUE revision FROM {record}) = []");
-        else if (mode == "update") sql = SurrealDbLibrarianDatabase.Condition($"(SELECT VALUE revision FROM {record}) != []");
-        sql += Write(record, "id", id, document, "w", values);
-        bool committed = await database.Transaction(sql, values, token).ConfigureAwait(false);
+        var values = new Dictionary<string, object?>((document is null ? 3 : 8) + (version is null ? 0 : 1));
+        SurrealDbMutation mutation = Prepare(id, document, mode, version, "", values);
+        bool committed = await database.CommitScript(SurrealDbMutation.Script([mutation]), values, token).ConfigureAwait(false);
         return committed ? document is null ? "deleted" : (string)values["wrevision"]! : null;
     }
     public async ValueTask<string> AddItem(string id, string document, CancellationToken cancellationToken = default)
@@ -117,5 +116,5 @@ internal sealed partial class SurrealDbLibrarianContainer(SurrealDbLibrarianData
         return checked((int)(await database.Query($"SELECT VALUE count() FROM {table} GROUP ALL;", null, cancellationToken).ConfigureAwait(false)).GetValues<long>(0).SingleOrDefault());
     }
     public async ValueTask DeleteAllItems(CancellationToken cancellationToken = default)
-    { Check(cancellationToken); await database.Transaction($"DELETE {table};", new Dictionary<string, object?>(), cancellationToken).ConfigureAwait(false); }
+    { Check(cancellationToken); await database.CommitScript(SurrealDbMutation.ClearTable(table), new Dictionary<string, object?>(2), cancellationToken).ConfigureAwait(false); }
 }

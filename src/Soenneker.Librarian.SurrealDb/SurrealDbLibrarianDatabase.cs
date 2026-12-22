@@ -1,7 +1,7 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Configuration;
@@ -36,40 +36,33 @@ public sealed class SurrealDbLibrarianDatabase : ILibrarianDatabase
         Key = SurrealDbIndexValue.Hex(key);
     }
     internal void Check(CancellationToken token = default) { ObjectDisposedException.ThrowIf(_disposed, this); token.ThrowIfCancellationRequested(); }
-    internal string Table(string name)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        return "librarian_" + Key + "_" + SurrealDbIndexValue.Hex(name);
-    }
     internal async ValueTask<SurrealDbResponse> Query(string sql, IReadOnlyDictionary<string, object?>? parameters, CancellationToken token)
     {
         Check(token);
         return (await _client.RawQuery(sql, parameters, token).ConfigureAwait(false)).EnsureAllOks();
     }
-    internal async ValueTask<bool> Transaction(string sql, Dictionary<string, object?> parameters, CancellationToken token)
+    internal async ValueTask<bool> CommitScript(string script, Dictionary<string, object?> parameters, CancellationToken token)
     {
         Check(token);
         parameters["librarian_guard"] = Key;
         parameters["librarian_nonce"] = Guid.NewGuid().ToString("N");
-        // Every write touches the same logical-database record. Snapshot conflicts also protect absent-key conditions.
-        string script = "BEGIN TRANSACTION; UPSERT type::record('librarian_guards', $librarian_guard) SET revision=$librarian_nonce; " + sql + " COMMIT TRANSACTION; RETURN true;";
         SurrealDbResponse response = await _client.RawQuery(script, parameters, token).ConfigureAwait(false);
         if (response.Errors.OfType<SurrealDbErrorResult>().Any(error => error.Details == FailedCondition || error.Details == "An error occurred: " + FailedCondition)) return false;
         response.EnsureAllOks();
         if (response.Count == 0 || !response.GetValue<bool>(response.Count - 1)) throw new InvalidOperationException("SurrealDB did not confirm the commit.");
         return true;
     }
-    internal static string Condition(string predicate) => "IF !(" + predicate + ") { THROW '" + FailedCondition + "'; }; ";
 
     public async ValueTask<ILibrarianContainer> GetContainer(string containerName, CancellationToken cancellationToken = default)
     {
-        string table = Table(containerName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(containerName);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             Check(cancellationToken);
             if (!_containers.TryGetValue(containerName, out SurrealDbLibrarianContainer? container))
             {
+                string table = "librarian_" + Key + "_" + SurrealDbIndexValue.Hex(containerName);
                 await Query("DEFINE TABLE IF NOT EXISTS librarian_guards SCHEMALESS; DEFINE TABLE IF NOT EXISTS " + table + " SCHEMALESS;", null, cancellationToken).ConfigureAwait(false);
                 _containers.Add(containerName, container = new SurrealDbLibrarianContainer(this, table));
             }
@@ -83,24 +76,33 @@ public sealed class SurrealDbLibrarianDatabase : ILibrarianDatabase
         batch.ValidateConcurrency(supportsVersions: true);
         Check(cancellationToken);
         if (batch.Writes.Count == 0) return true;
-        var sql = new StringBuilder();
-        var parameters = new Dictionary<string, object?>();
-        int i = 0;
-        foreach (LibrarianWrite write in batch.Writes)
+        var writes = batch.Writes;
+        int capacity = 2; // Guard and nonce
+        for (int i = 0; i < writes.Count; i++)
         {
-            var container = (SurrealDbLibrarianContainer)await GetContainer(write.Container, cancellationToken).ConfigureAwait(false);
-            string idParameter = "id" + i;
-            string record = container.Record(write.Id, idParameter, parameters);
-            if (write.CreateOnly) sql.Append(Condition($"(SELECT VALUE revision FROM {record}) = []"));
-            if (write.ExpectedVersion is not null)
-            {
-                parameters["expected" + i] = write.ExpectedVersion;
-                sql.Append(Condition($"(SELECT VALUE revision FROM {record}) = [$expected{i}]"));
-            }
-            sql.Append(container.Write(record, idParameter, write.Id, write.Value, "w" + i, parameters));
-            i++;
+            LibrarianWrite write = writes[i];
+            capacity += (write.Value is null ? 1 : 6) + (write.ExpectedVersion is null ? 0 : 1);
         }
-        return await Transaction(sql.ToString(), parameters, cancellationToken).ConfigureAwait(false);
+
+        var parameters = new Dictionary<string, object?>(capacity);
+        // Keep only the statement inputs across awaits. Bind and validate each write in order.
+        SurrealDbMutation[] mutations = ArrayPool<SurrealDbMutation>.Shared.Rent(writes.Count);
+        string script;
+        try
+        {
+            for (int i = 0; i < writes.Count; i++)
+            {
+                LibrarianWrite write = writes[i];
+                var container = (SurrealDbLibrarianContainer)await GetContainer(write.Container, cancellationToken).ConfigureAwait(false);
+                mutations[i] = container.Prepare(write.Id, write.Value, write.CreateOnly ? "add" : "", write.ExpectedVersion, i.ToString(), parameters);
+            }
+            script = SurrealDbMutation.Script(mutations.AsSpan(0, writes.Count));
+        }
+        finally
+        {
+            ArrayPool<SurrealDbMutation>.Shared.Return(mutations, clearArray: true);
+        }
+        return await CommitScript(script, parameters, cancellationToken).ConfigureAwait(false);
     }
     public ValueTask Save(CancellationToken cancellationToken = default) { Check(cancellationToken); return ValueTask.CompletedTask; }
     public ValueTask MarkDirty(string containerName, CancellationToken cancellationToken = default) => Save(cancellationToken);
