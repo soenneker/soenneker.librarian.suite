@@ -46,7 +46,7 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Soenneker.Asyncs.Semaphores" Version="11.0.55" />
+        <PackageReference Include="Soenneker.Asyncs.Semaphores" Version="11.0.57" />
         <PackageReference Include="MongoDB.Driver" Version="3.14.2" />
         <ProjectReference Include="../Soenneker.Librarian.Abstractions/Soenneker.Librarian.Abstractions.csproj" />
     </ItemGroup>
