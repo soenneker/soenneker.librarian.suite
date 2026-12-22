@@ -46,4 +46,15 @@ public class RedisEncodingTests
         const string safe = "jobs.state-123_A";
         if (!ReferenceEquals(safe, RedisIndexValue.KeySegment(safe)) || RedisIndexValue.KeySegment(":%*") != "%003A%0025%002A") throw new Exception("Key escaping changed.");
     }
+
+    [Test]
+    public void Text_keys_preserve_raw_UTF16_units_across_chunk_boundaries()
+    {
+        foreach (int length in new[] { 4, 5, 15, 16, 17, 255, 256, 257, 513 })
+        {
+            string text = new string('A', length - 4) + "\u0000\uD800\uFFFF\uDC00";
+            string expected = "3" + new string('A', length - 4).Replace("A", "0041") + "0000D800FFFFDC00";
+            if (Encode(text) != expected) throw new Exception($"Stored text format changed for length {text.Length}.");
+        }
+    }
 }
