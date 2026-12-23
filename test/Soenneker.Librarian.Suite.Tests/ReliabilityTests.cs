@@ -1,3 +1,6 @@
+using Soenneker.Utils.MemoryStream;
+using Microsoft.Extensions.Logging.Abstractions;
+using Soenneker.Utils.File.Abstract;
 using System;
 using System.IO;
 using System.Linq;
@@ -14,6 +17,8 @@ namespace Soenneker.Librarian.Suite.Tests;
 
 public sealed class ReliabilityTests
 {
+    private static readonly IFileUtil _files = new Soenneker.Utils.File.FileUtil(NullLogger<Soenneker.Utils.File.FileUtil>.Instance, new MemoryStreamUtil());
+
     [Test]
     public async Task Failed_final_flush_can_be_retried(CancellationToken cancellationToken)
     {
@@ -22,15 +27,15 @@ public sealed class ReliabilityTests
         var container = await database.GetContainer("rows", cancellationToken);
         await container.AddItem("pending", "{\"score\":7}", cancellationToken);
         // Invalid persisted JSON produces a real storage failure on every supported platform.
-        await File.WriteAllTextAsync(fixture.Path, "invalid", cancellationToken);
+        await _files.Write(fixture.Path, "invalid", cancellationToken: cancellationToken);
         bool failed = false;
         try { await database.DisposeAsync(); }
         catch (System.Text.Json.JsonException) { failed = true; }
         if (!failed) throw new Exception("The failing final flush was swallowed.");
-        await File.WriteAllTextAsync(fixture.Path, "{}", cancellationToken);
+        await _files.Write(fixture.Path, "{}", cancellationToken: cancellationToken);
         await database.DisposeAsync();
         await database.DisposeAsync();
-        if (!(await File.ReadAllTextAsync(fixture.Path, cancellationToken)).Contains("pending"))
+        if (!(await _files.Read(fixture.Path, cancellationToken: cancellationToken)).Contains("pending"))
             throw new Exception("Retrying disposal lost the pending document.");
     }
 

@@ -1,3 +1,5 @@
+using Soenneker.Utils.MemoryStream;
+using Soenneker.Utils.File.Abstract;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -20,6 +22,8 @@ namespace Soenneker.Librarian.Suite.Tests;
 
 public sealed class SecurityRegressionTests
 {
+    private static readonly IFileUtil _files = new Soenneker.Utils.File.FileUtil(NullLogger<Soenneker.Utils.File.FileUtil>.Instance, new MemoryStreamUtil());
+
     [Test]
     [Arguments(0xD800)]
     [Arguments(0xD801)]
@@ -38,7 +42,7 @@ public sealed class SecurityRegressionTests
             await using (var original = new MauiSecureLibrarianDatabase(validScope, storage, NullLogger<MauiSecureLibrarianDatabase>.Instance, directory))
                 await (await original.GetContainer("items", cancellationToken)).AddItem("one", "private-message", cancellationToken);
             string path = MauiSecureLibrarianDatabase.GetFilePath(validScope, directory);
-            byte[] ciphertext = await File.ReadAllBytesAsync(path, cancellationToken);
+            byte[] ciphertext = await _files.ReadToBytes(path, cancellationToken: cancellationToken);
             KeyValuePair<string, string> key = storage.Values.Single();
             storage.Fail = true;
 
@@ -50,7 +54,7 @@ public sealed class SecurityRegressionTests
             await RejectScope(() => keys.DeleteKey(invalidScope, cancellationToken));
             await RejectScope(() => MauiSecureLibrarianDatabase.DeleteStorage(invalidScope, storage, directory, cancellationToken));
 
-            byte[] after = await File.ReadAllBytesAsync(path, cancellationToken);
+            byte[] after = await _files.ReadToBytes(path, cancellationToken: cancellationToken);
             if (!ciphertext.SequenceEqual(after) ||
                 storage.Values.Count != 1 || !storage.Values.Single().Equals(key))
                 throw new Exception("A malformed scope changed another scope's persisted data or key.");
@@ -77,7 +81,7 @@ public sealed class SecurityRegressionTests
             await using (var database = new MauiSecureLibrarianDatabase(scope, storage, NullLogger<MauiSecureLibrarianDatabase>.Instance, directory))
                 await (await database.GetContainer("items", cancellationToken)).AddItem("one", "private-message", cancellationToken);
             byte[] key = Convert.FromBase64String(storage.Values["Librarian.Secure.v1." + hash]);
-            byte[] ciphertext = await File.ReadAllBytesAsync(path, cancellationToken);
+            byte[] ciphertext = await _files.ReadToBytes(path, cancellationToken: cancellationToken);
             byte[] plaintext = new byte[ciphertext.Length - 36];
             try
             {

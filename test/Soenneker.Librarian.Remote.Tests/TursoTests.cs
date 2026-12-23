@@ -1,3 +1,6 @@
+using Soenneker.Utils.MemoryStream;
+using Microsoft.Extensions.Logging.Abstractions;
+using Soenneker.Utils.File.Abstract;
 using System.Text.Json;
 using Soenneker.Librarian.Abstractions;
 using Soenneker.Librarian.Abstractions.Transactions;
@@ -9,6 +12,8 @@ namespace Soenneker.Librarian.Remote.Tests;
 
 public sealed class TursoTests
 {
+    private static readonly IFileUtil _files = new Soenneker.Utils.File.FileUtil(NullLogger<Soenneker.Utils.File.FileUtil>.Instance, new MemoryStreamUtil());
+
     [Test]
     public async Task Transactions_indexes_persistence_and_versions(CancellationToken token)
     {
@@ -64,7 +69,7 @@ public sealed class TursoTests
         }
         finally
         {
-            foreach (string suffix in new[] { "", "-wal", "-shm" }) if (File.Exists(path + suffix)) File.Delete(path + suffix);
+            foreach (string suffix in new[] { "", "-wal", "-shm" }) if (await _files.Exists(path + suffix)) await _files.Delete(path + suffix);
         }
     }
 
@@ -88,7 +93,7 @@ public sealed class TursoTests
             bool[] results = await Task.WhenAll(Attempt(first, "1"), Attempt(second, "2"));
             Check(results.Count(x => x) == 1, "Conditional writers both won or both failed.");
         }
-        finally { foreach (string suffix in new[] { "", "-wal", "-shm" }) if (File.Exists(path + suffix)) File.Delete(path + suffix); }
+        finally { foreach (string suffix in new[] { "", "-wal", "-shm" }) if (await _files.Exists(path + suffix)) await _files.Delete(path + suffix); }
     }
 
     private static void Check(bool condition, string message) { if (!condition) throw new Exception(message); }

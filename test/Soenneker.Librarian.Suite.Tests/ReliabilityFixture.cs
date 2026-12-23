@@ -1,3 +1,5 @@
+using Soenneker.Utils.MemoryStream;
+using Microsoft.Extensions.Logging.Abstractions;
 using System;
 using System.IO;
 using System.Threading.Tasks;
@@ -13,6 +15,8 @@ namespace Soenneker.Librarian.Suite.Tests;
 
 internal sealed class ReliabilityFixture : IAsyncDisposable
 {
+    private static readonly IFileUtil _files = new Soenneker.Utils.File.FileUtil(NullLogger<Soenneker.Utils.File.FileUtil>.Instance, new MemoryStreamUtil());
+
     private readonly ServiceProvider _provider;
     private readonly RedisPersistenceFixture? _redis;
     public string Path { get; } = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"librarian-reliability-{Guid.NewGuid()}.json");
@@ -36,6 +40,6 @@ internal sealed class ReliabilityFixture : IAsyncDisposable
     {
         await _provider.DisposeAsync();
         if (_redis is not null) await _redis.DisposeAsync();
-        if (File.Exists(Path)) File.Delete(Path);
+        if (await _files.Exists(Path)) await _files.Delete(Path);
     }
 }
