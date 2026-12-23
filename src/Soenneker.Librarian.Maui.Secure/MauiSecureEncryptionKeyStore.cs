@@ -4,17 +4,18 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Maui.Storage;
 using Soenneker.Librarian.Core.Security;
+using Soenneker.Asyncs.Semaphores;
 
 namespace Soenneker.Librarian.Maui.Secure;
 
 public sealed class MauiSecureEncryptionKeyStore(ISecureStorage storage) : ILibrarianEncryptionKeyStore
 {
-    private static readonly SemaphoreSlim Gate = new(1, 1);
+    private static readonly AsyncSemaphore Gate = new(1, 1);
 
     public async ValueTask<byte[]> GetKey(string scope, bool allowCreate, CancellationToken cancellationToken = default)
     {
         string name = GetKeyName(scope);
-        await Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var lease = await Gate.Acquire(cancellationToken).ConfigureAwait(false);
         try
         {
             string? stored = await storage.GetAsync(name).ConfigureAwait(false);
@@ -36,15 +37,15 @@ public sealed class MauiSecureEncryptionKeyStore(ISecureStorage storage) : ILibr
             }
             catch { CryptographicOperations.ZeroMemory(key); throw; }
         }
-        finally { Gate.Release(); }
+        finally { lease.Dispose(); }
     }
 
     public async ValueTask DeleteKey(string scope, CancellationToken cancellationToken = default)
     {
         string name = GetKeyName(scope);
-        await Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var lease = await Gate.Acquire(cancellationToken).ConfigureAwait(false);
         try { storage.Remove(name); }
-        finally { Gate.Release(); }
+        finally { lease.Dispose(); }
     }
 
     private static string GetKeyName(string scope) => "Librarian.Secure.v1." + MauiSecureScope.GetHash(scope);

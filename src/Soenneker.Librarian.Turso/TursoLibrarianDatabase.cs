@@ -7,13 +7,14 @@ using Microsoft.Extensions.Configuration;
 using Soenneker.Librarian.Abstractions;
 using Soenneker.Librarian.Abstractions.Transactions;
 using Turso;
+using Soenneker.Asyncs.Semaphores;
 
 namespace Soenneker.Librarian.Turso;
 
 public sealed class TursoLibrarianDatabase : ILibrarianDatabase
 {
     private readonly string _connectionString;
-    private readonly SemaphoreSlim _gate = new(1);
+    private readonly AsyncSemaphore _gate = new(1);
     private readonly Dictionary<string, TursoLibrarianContainer> _containers = new(StringComparer.Ordinal);
     private bool _initialized;
     private volatile bool _disposed;
@@ -52,7 +53,7 @@ public sealed class TursoLibrarianDatabase : ILibrarianDatabase
         try
         {
             await connection.OpenAsync(token).ConfigureAwait(false);
-            await _gate.WaitAsync(token).ConfigureAwait(false);
+            var lease = await _gate.Acquire(token).ConfigureAwait(false);
             try
             {
                 Check();
@@ -68,7 +69,7 @@ public sealed class TursoLibrarianDatabase : ILibrarianDatabase
                     _initialized = true;
                 }
             }
-            finally { _gate.Release(); }
+            finally { lease.Dispose(); }
             return connection;
         }
         catch { await connection.DisposeAsync().ConfigureAwait(false); throw; }
@@ -85,7 +86,7 @@ public sealed class TursoLibrarianDatabase : ILibrarianDatabase
     public async ValueTask<ILibrarianContainer> GetContainer(string containerName, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(containerName);
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var lease = await _gate.Acquire(cancellationToken).ConfigureAwait(false);
         try
         {
             Check();
@@ -93,7 +94,7 @@ public sealed class TursoLibrarianDatabase : ILibrarianDatabase
                 _containers.Add(containerName, container = new TursoLibrarianContainer(containerName, this));
             return container;
         }
-        finally { _gate.Release(); }
+        finally { lease.Dispose(); }
     }
 
     public async ValueTask<bool> Execute(LibrarianBatch batch, CancellationToken cancellationToken = default)
@@ -126,15 +127,15 @@ public sealed class TursoLibrarianDatabase : ILibrarianDatabase
     public ValueTask MarkDirty(string containerName, CancellationToken cancellationToken = default) => Save(cancellationToken);
     public async ValueTask<bool> UnloadContainer(string containerName, CancellationToken cancellationToken = default)
     {
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var lease = await _gate.Acquire(cancellationToken).ConfigureAwait(false);
         try { Check(); if (!_containers.Remove(containerName, out TursoLibrarianContainer? container)) return false; container.Dispose(); return true; }
-        finally { _gate.Release(); }
+        finally { lease.Dispose(); }
     }
     public async ValueTask DisposeAsync()
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
+        var lease = await _gate.Acquire().ConfigureAwait(false);
         try { if (_disposed) return; _disposed = true; foreach (var container in _containers.Values) container.Dispose(); _containers.Clear(); }
-        finally { _gate.Release(); }
+        finally { lease.Dispose(); }
     }
 
     private static readonly string[] Schema =

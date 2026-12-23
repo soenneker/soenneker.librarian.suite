@@ -10,6 +10,7 @@ using Soenneker.Librarian.Abstractions;
 using Soenneker.Librarian.Abstractions.Transactions;
 using SurrealDb.Net;
 using SurrealDb.Net.Models.Response;
+using Soenneker.Asyncs.Semaphores;
 
 namespace Soenneker.Librarian.SurrealDb;
 
@@ -17,7 +18,7 @@ public sealed class SurrealDbLibrarianDatabase : ILibrarianDatabase
 {
     private readonly ISurrealDbClient _client;
     private readonly bool _ownsClient;
-    private readonly SemaphoreSlim _gate = new(1);
+    private readonly AsyncSemaphore _gate = new(1);
     private readonly Dictionary<string, SurrealDbLibrarianContainer> _containers = new(StringComparer.Ordinal);
     private volatile bool _disposed;
     internal string Key { get; }
@@ -56,7 +57,7 @@ public sealed class SurrealDbLibrarianDatabase : ILibrarianDatabase
     public async ValueTask<ILibrarianContainer> GetContainer(string containerName, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(containerName);
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var lease = await _gate.Acquire(cancellationToken).ConfigureAwait(false);
         try
         {
             Check(cancellationToken);
@@ -68,7 +69,7 @@ public sealed class SurrealDbLibrarianDatabase : ILibrarianDatabase
             }
             return container;
         }
-        finally { _gate.Release(); }
+        finally { lease.Dispose(); }
     }
     public async ValueTask<bool> Execute(LibrarianBatch batch, CancellationToken cancellationToken = default)
     {
@@ -108,13 +109,13 @@ public sealed class SurrealDbLibrarianDatabase : ILibrarianDatabase
     public ValueTask MarkDirty(string containerName, CancellationToken cancellationToken = default) => Save(cancellationToken);
     public async ValueTask<bool> UnloadContainer(string containerName, CancellationToken cancellationToken = default)
     {
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var lease = await _gate.Acquire(cancellationToken).ConfigureAwait(false);
         try { Check(cancellationToken); if (!_containers.Remove(containerName, out var container)) return false; container.Dispose(); return true; }
-        finally { _gate.Release(); }
+        finally { lease.Dispose(); }
     }
     public async ValueTask DisposeAsync()
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
+        var lease = await _gate.Acquire().ConfigureAwait(false);
         try
         {
             if (_disposed) return;
@@ -123,6 +124,6 @@ public sealed class SurrealDbLibrarianDatabase : ILibrarianDatabase
             _containers.Clear();
             if (_ownsClient) await _client.DisposeAsync().ConfigureAwait(false);
         }
-        finally { _gate.Release(); }
+        finally { lease.Dispose(); }
     }
 }
