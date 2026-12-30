@@ -433,22 +433,7 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
         return 1
         """;
 
-    // Limit the size of each script request. Every document and bucket key is
-    // explicit for cluster routing. The transaction publishes all chunks together.
     private const int BackfillChunkSize = 32;
-    private const string BackfillIndexScript = """
-        local distinct = KEYS[3] ~= KEYS[1]
-        for p = 3, #ARGV, 2 do
-            local id, value = ARGV[p], ARGV[p+1]
-            local member = value .. "!" .. id
-            redis.call("HSET", KEYS[p+1], ARGV[1], value, ARGV[2], member)
-            redis.call("ZADD", KEYS[1], 0, member)
-            redis.call("SADD", KEYS[2], id)
-            if distinct then redis.call("ZADD", KEYS[3], 0, value) end
-            redis.call("SADD", KEYS[p+2], id)
-        end
-        return 1
-        """;
 
     public async ValueTask EnsureIndex(string fieldPath, CancellationToken cancellationToken = default)
     {
@@ -476,9 +461,10 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
             cancellationToken.ThrowIfCancellationRequested();
             var index = new RedisBatchIndex(_prefix, fieldPath, _database.UseCompactStorage);
             ITransaction transaction = Transaction(store, version);
-            var commands = new List<Task>(entries.Count / BackfillChunkSize + 4);
+            int chunks = (entries.Count + BackfillChunkSize - 1) / BackfillChunkSize;
+            var commands = new List<Task>(2 * entries.Count + chunks * (_database.UseCompactStorage ? 2 : 3) + 3);
             for (int start = 0; start < entries.Count; start += BackfillChunkSize)
-                commands.Add(BackfillChunk(transaction, index, entries, start));
+                BackfillChunk(transaction, commands, index, entries, start);
             commands.Add(transaction.SetAddAsync(Schema, fieldPath));
             commands.Add(transaction.SetAddAsync(SortSchema, fieldPath));
             commands.Add(ChangeVersion(transaction));
@@ -487,28 +473,28 @@ public sealed partial class RedisLibrarianContainer : ILibrarianContainer
         }
     }
 
-    private Task<RedisResult> BackfillChunk(ITransaction transaction, RedisBatchIndex index,
+    // Garnet can stall on keyed EVAL inside MULTI. Queue native writes under the
+    // same version condition so readers never see a partially published index.
+    private void BackfillChunk(ITransaction transaction, List<Task> commands, RedisBatchIndex index,
         List<(string Id, string Value)> entries, int start)
     {
         int count = Math.Min(BackfillChunkSize, entries.Count - start);
-        var keys = new RedisKey[3 + 2 * count];
-        keys[0] = index.Index;
-        keys[1] = index.Present;
-        keys[2] = _database.UseCompactStorage ? index.Index : index.Distinct;
-        var args = new RedisValue[2 + 2 * count];
-        args[0] = index.Field;
-        args[1] = index.SortField;
+        var members = new SortedSetEntry[count];
+        var ids = new RedisValue[count];
+        var distinct = _database.UseCompactStorage ? null : new SortedSetEntry[count];
         for (int i = 0; i < count; i++)
         {
             var (id, value) = entries[start + i];
-            int p = 2 + 2 * i;
-            keys[p + 1] = Document(id);
-            keys[p + 2] = index.Bucket(value);
-            args[p] = id;
-            args[p + 1] = value;
+            string member = value + "!" + id;
+            commands.Add(transaction.HashSetAsync(Document(id), [new HashEntry(index.Field, value), new HashEntry(index.SortField, member)]));
+            commands.Add(transaction.SetAddAsync(index.Bucket(value), id));
+            members[i] = new SortedSetEntry(member, 0);
+            ids[i] = id;
+            if (distinct != null) distinct[i] = new SortedSetEntry(value, 0);
         }
-        // MULTI cannot recover a script cache miss after EXEC.
-        return transaction.ScriptEvaluateAsync(BackfillIndexScript, keys, args, CommandFlags.NoScriptCache);
+        commands.Add(transaction.SortedSetAddAsync(index.Index, members));
+        commands.Add(transaction.SetAddAsync(index.Present, ids));
+        if (distinct != null) commands.Add(transaction.SortedSetAddAsync(index.Distinct, distinct));
     }
 
     private static async ValueTask RetryIndexConflict(int attempt, CancellationToken token)
