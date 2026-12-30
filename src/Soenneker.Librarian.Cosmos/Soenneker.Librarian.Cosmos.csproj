@@ -47,7 +47,7 @@
 
     <ItemGroup>
         <PackageReference Include="Soenneker.Cosmos.Repositories.General" Version="11.0.918" />
-        <PackageReference Include="Soenneker.Cosmos.Repositories.Audits" Version="11.0.1021" />
+        <PackageReference Include="Soenneker.Cosmos.Repositories.Audits" Version="11.0.1022" />
         <PackageReference Include="Soenneker.Asyncs.Semaphores" Version="11.0.59" />
         <ProjectReference Include="../Soenneker.Librarian.Abstractions/Soenneker.Librarian.Abstractions.csproj" />
     </ItemGroup>
