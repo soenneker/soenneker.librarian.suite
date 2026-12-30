@@ -10,7 +10,7 @@
     </PropertyGroup>
 
     <ItemGroup>
-        <PackageReference Include="Soenneker.Utils.Directory" Version="11.0.1028" />
+        <PackageReference Include="Soenneker.Utils.Directory" Version="11.0.1029" />
         <PackageReference Include="Moq" Version="4.21.0" />
         <PackageReference Include="TUnit" Version="1.96.0" />
     </ItemGroup>
